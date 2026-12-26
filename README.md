@@ -1,116 +1,73 @@
-# Gestion Chèques Impayés — Tunisie v7
+# Gestion Chèques & Traites Impayés — Tunisie
 
-Application desktop Python/PySide6 + SQLite embarqué.
-Aucune installation de base de données requise.
+Application desktop Windows en **Python / PySide6** avec base **SQLite embarquée** (FTS5, WAL), packagée avec **Nuitka** et mise à jour automatique via **Velopack**.
 
-## Démarrage rapide
+## Fonctionnalités principales
 
-```
-pip install PySide6 reportlab openpyxl msoffcrypto-tool
+- **Gestion des dossiers & effets (1 dossier / N effets)** : prise en charge des **chèques impayés** et des **traites / lettres de change (كمبيالة)** avec numérotation, boîtes d'archive et suivi des emplacements physiques.
+- **Conformité légale tunisienne (Loi n° 2024-41 & Code de Commerce)** :
+  - Seuil pénal > 5 000 DT et plafond post-02/02/2025 pour les chèques.
+  - Calcul des intérêts légaux titre par titre (taux BCT configurable, 8 %/an par défaut).
+  - Suivi des délais de prescription (pénal 3 ans art. 5 CPP / civil 15 ans art. 402 COC ; traites acceptées / non acceptées art. 335 C.com), ARP et protêts.
+- **Attestations de paiement (FR / AR / Bilingue)** :
+  - Gestion multi-sociétés émettrices (personne morale ou physique, gérant, CIN, en-têtes FR/AR et logo).
+  - Sélection des chèques concernés, mode groupé ou **1 attestation séparée par chèque**, alerte multi-créditeurs, aperçu A4 et export PDF vectoriel.
+- **Recouvrement & Trésorerie** :
+  - Relances prioritaires avec scoring configurable.
+  - Portefeuille SRC (remises, règlements, retours, bordereaux PDF).
+  - Échéanciers de paiement, encaissements, remises en caisse et **journal d'audit**.
+- **Import / Export** :
+  - Import Excel (`.xlsx`) avec détection des fusions et trajectoires.
+  - Export Excel (`.xlsx`) et CSV sécurisé des listes filtrées et du classement par société.
+
+## Démarrage rapide (développement)
+
+```powershell
+pip install -r requirements.txt
 python main.py
 ```
 
-## Base pré-remplie (données réelles importées)
+La base SQLite locale (`cheques.db`) est créée automatiquement au premier lancement et n'est jamais versionnée dans Git.
 
-| Catégorie | Dossiers | Chèques | Montant |
-|---|---|---|---|
-| Impayés (BOITE) | 12 | — | 215 178 DT |
-| En recouvrement SRC | 415 | — | 325 124 DT |
-| Réglés (CLOT) | 205 | — | 644 799 DT |
-| Irrécouvrables | 205 | — | 406 311 DT |
-| **TOTAL** | **837** | **4 483** | **1 591 412 DT** |
+## Compilation & Distribution (Nuitka + Velopack)
 
-## Modèle de données
+Prérequis : Python 3.12+, `.NET 8 SDK` et `dotnet tool install -g vpk`.
 
-```
-DOSSIER (1)
-  ├── DÉBITEUR (1)          raison_sociale, téléphone, banque
-  ├── CHÈQUES (N)           n°chèque, banque, montant, date, motif
-  ├── ACTIONS (N)           historique relances (appels, MDM, SRC…)
-  ├── ÉCHÉANCES (N)         plan de paiement échelonné
-  └── HISTORIQUE_NUMEROS    tous les N° successifs du dossier
+```powershell
+# Build local rapide (sans LTO)
+.\build_velopack.ps1 -Fast
+
+# Build release optimisé (LTO activé)
+.\build_velopack.ps1 -Version 1.0.0
 ```
 
-## Numérotation des dossiers
-
-| Source | Format | Exemple |
-|---|---|---|
-| Boîtes d'archive | BOITE{N}-{ordre:03d} | BOITE1-081 |
-| Bordereaux SRC | GLOB{N}-{ordre:03d} | GLOB4-057 |
-| Dossiers clôturés | CLOT{N}-{ordre:03d} | CLOT3-120 |
-| Irrécouvrables | IRR{N}-{ordre:03d} | IRR2-003 |
-| N° SRC (1070.xxx) | conservé dans historique_numeros | 1070.257 |
-
-## Détection des trajectoires (371 dossiers)
-
-L'importateur reconstruit automatiquement les transitions d'état via 3 clés :
-1. **N° SRC** `1070.XXX` — liaison la plus fiable
-2. **Nom + N° chèque** — si numéro non vide
-3. **Nom + Montant** — liaison probabiliste
-
-Trajectoires détectées :
-
-| Trajectoire | Nb | Statut final |
-|---|---|---|
-| GLOBAL → IRRECOUV | 180 | irrecouvrables |
-| BOITE → CLOT | 76 | réglé |
-| CLOT → GLOBAL | 75 | recouvrement |
-| CLOT → GLOBAL → IRRECOUV | 20 | irrecouvrables |
-| Autres | 20 | selon étapes |
-
-## Fusion inter-boites (débiteurs multi-boites)
-
-Détection des dossiers d'un même débiteur répartis dans plusieurs boites :
-- Critère 1 : même `debiteur_id` (fusion sûre)
-- Critère 2 : noms similaires + même banque (inversion prénom/nom tolérée)
-
-## Algorithme de scoring (priorité d'appel)
-
-9 critères pondérables sur 100 pts :
-
-| Critère | Poids défaut |
-|---|---|
-| Montant total des chèques | 25 |
-| Ancienneté (jours depuis retour) | 20 |
-| Risque prescription (1 an CC art.411) | 15 |
-| Délai depuis dernière relance | 10 |
-| Intérêts légaux cumulés | 8 |
-| Manque de réactivité débiteur | 8 |
-| Nombre de chèques (frais) | 5 |
-| Incidents antérieurs | 5 |
-| Accord rompu | 4 |
-
-Niveaux : **Critique** ≥ 70 · **Prioritaire** 40–70 · **Surveiller** 20–40 · **Pause** < 20
-
-## Référentiel légal tunisien intégré
-
-- CC art. 410 : délai présentation 20 jours
-- CC art. 411 : recours porteur 1 an
-- CC art. 412 : prescription 6 mois endosseurs
-- CP art. 411 bis : chèque sans provision — pénal
-- Taux BCT configurable (défaut 8 %/an)
-- Timbre de quittance 0,600 DT
+En mode packagé (Velopack), les données utilisateur (`cheques.db`, `backups/`, `app.log`) sont stockées dans `%LOCALAPPDATA%\ChequesImpayes\data` afin d'être intégralement préservées lors des mises à jour automatiques.
 
 ## Structure du projet
 
-```
+```text
 cheques_impayes/
-├── main.py                     Point d'entrée
-├── cheques.db                  Base SQLite (837 dossiers, 4483 chèques)
-├── requirements.txt
-├── LANCER.bat                  Raccourci Windows
+├── main.py                      Point d'entrée + bootstrap Velopack
+├── version.py                   Version et URL de mise à jour
+├── build_velopack.ps1           Script de build Nuitka + Velopack
+├── requirements.txt             Dépendances Python
+├── assets/                      Ressources graphiques embarquées
 ├── core/
-│   ├── database.py             SQLite + WAL + FTS5 + sauvegarde
-│   ├── dao.py                  Toutes les requêtes SQL
-│   └── scoring.py              Algorithme de priorité
+│   ├── paths.py                 Résolution des chemins (dev / packagé)
+│   ├── database.py              SQLite + WAL + FTS5 + sauvegardes auto
+│   ├── dao.py                   Accès aux données, sécurité PBKDF2 & audit
+│   ├── scoring.py               Algorithme de priorité de recouvrement
+│   ├── export.py                Export Excel (.xlsx) et CSV sécurisé
+│   └── updater.py               Mises à jour automatiques Velopack
 ├── ui/
-│   ├── main_window.py          Fenêtre principale
-│   ├── font_helper.py          Polices cross-platform
-│   ├── widgets.py              Composants réutilisables
-│   ├── tabs/                   7 onglets principaux
-│   └── dialogs/                8 dialogues
+│   ├── main_window.py           Fenêtre principale
+│   ├── widgets.py               Composants UI réutilisables
+│   ├── tabs/                    Modules principaux (Tableau de bord, Dossiers, Chèques, SRC…)
+│   └── dialogs/                 Fiches, paiements, attestations, bordereaux
 ├── reports/
-│   └── pdf_generator.py        Rapports + bordereaux PDF
+│   ├── pdf_generator.py         Rapports & bordereaux PDF (ReportLab)
+│   └── attestation_generator.py Attestations de paiement FR / AR / Bilingue
 └── utils/
-    └── importer_excel.py       Importateur Excel avec détection trajectoires
+    ├── importer_excel.py        Importateur Excel
+    └── print_helper.py          Impression directe
 ```
