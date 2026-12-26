@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
 )
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont, QBrush, QColor
+from PySide6.QtGui import QFont, QBrush, QColor, QKeySequence, QShortcut
 
 import core.dao as dao
 from core.scoring import score_from_row
@@ -28,13 +28,30 @@ class DetailDialog(QDialog):
         self.setWindowTitle("Détail dossier")
         self.setMinimumSize(900, 700)
         self._did = dossier_id
-        self._dids = dossier_ids or [dossier_id]
+        dids = list(dossier_ids) if dossier_ids else []
+        if len(dids) <= 1:
+            # Charger automatiquement les dossiers de la même boîte (ou tous les dossiers)
+            # pour permettre la navigation Précédent / Suivant même après une recherche ou depuis SRC
+            cur_dos = dao.query("SELECT boite_id FROM dossiers WHERE id=?", (dossier_id,))
+            boite_id = cur_dos[0].get("boite_id") if cur_dos else None
+            if boite_id is not None:
+                sibs = dao.query(
+                    "SELECT id FROM dossiers WHERE boite_id=? ORDER BY numero_dossier ASC, id ASC",
+                    (boite_id,),
+                )
+                dids = [int(r["id"]) for r in sibs]
+            if len(dids) <= 1:
+                all_d = dao.query("SELECT id FROM dossiers ORDER BY numero_dossier ASC, id ASC")
+                dids = [int(r["id"]) for r in all_d]
+        self._dids = dids or [dossier_id]
         try:
             self._curr_idx = self._dids.index(dossier_id)
         except ValueError:
             self._dids.append(dossier_id)
             self._curr_idx = len(self._dids) - 1
         self._build_ui()
+        QShortcut(QKeySequence("Alt+Left"), self, activated=self._prev_dossier)
+        QShortcut(QKeySequence("Alt+Right"), self, activated=self._next_dossier)
         self._load()
         self._update_nav_buttons()
 
