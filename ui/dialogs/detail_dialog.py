@@ -50,8 +50,8 @@ class DetailDialog(QDialog):
             self._dids.append(dossier_id)
             self._curr_idx = len(self._dids) - 1
         self._build_ui()
-        QShortcut(QKeySequence("Alt+Left"), self, activated=self._prev_dossier)
-        QShortcut(QKeySequence("Alt+Right"), self, activated=self._next_dossier)
+        QShortcut(QKeySequence("Alt+Left"), self, self._prev_dossier)
+        QShortcut(QKeySequence("Alt+Right"), self, self._next_dossier)
         self._load()
         self._update_nav_buttons()
 
