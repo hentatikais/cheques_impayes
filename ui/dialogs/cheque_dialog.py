@@ -348,6 +348,11 @@ class ChequeDialog(QDialog):
         else:
             self.setWindowTitle("Ajouter une traite" if is_tr else "Ajouter un chèque")
 
+        self._cert_paiement.setText(
+            "Certificat de paiement délivré (cette traite)"
+            if is_tr
+            else "Certificat de paiement délivré (ce chèque)"
+        )
         # Visibilité des champs chèque vs traite
         for w in (self._pres_w, self._attest):
             self._form.setRowVisible(w, not is_tr)

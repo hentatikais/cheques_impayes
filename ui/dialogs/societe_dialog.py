@@ -60,6 +60,9 @@ def configure_societe_combobox(
         combo.clearEditText()
     elif combo.count() > 0:
         combo.setCurrentIndex(0)
+    le = combo.lineEdit()
+    if le is not None:
+        le.setCursorPosition(0)
     combo.blockSignals(False)
 
 

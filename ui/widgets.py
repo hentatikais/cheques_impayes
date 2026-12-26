@@ -372,6 +372,8 @@ def configure_searchable_combobox(
         else:
             combo.setCurrentIndex(-1)
             combo.clearEditText()
+        if line_edit is not None:
+            line_edit.setCursorPosition(0)
         combo.blockSignals(False)
 
 
