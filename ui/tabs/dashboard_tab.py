@@ -211,11 +211,11 @@ class DashboardTab(QWidget):
         # Alertes proactives
         alerts = alerts or {}
         alert_parts = []
-        n_tr = alerts.get("traites_echeance_7j", 0)
+        n_tr = alerts.get("traites_prescription_30j", 0)
         n_pr = alerts.get("cheques_prescription_30j", 0)
         n_arp = alerts.get("arp_non_regles", 0)
         if n_tr:
-            alert_parts.append(f"📄 {n_tr} traite(s) à échéance ≤ 7 j / échue(s) non réglée(s)")
+            alert_parts.append(f"📄 {n_tr} traite(s) à moins de 30 j de la prescription (art. 335 C.com)")
         if n_pr:
             alert_parts.append(f"⏳ {n_pr} chèque(s) > 5 000 DT à moins de 30 j de la prescription pénale")
         if n_arp:

@@ -1454,7 +1454,7 @@ def echeances_semaine() -> list[dict]:
 
 def dashboard_alerts() -> dict:
     """Alertes proactives pour le tableau de bord :
-    - traites à échéance <= 7 jours (ou échues) non réglées
+    - traites impayées proches de la prescription (< 30 j avant 3 ans si acceptée / 1 an sinon — art. 335 C.com)
     - chèques > 5 000 DT proches de la prescription pénale (< 30 jours avant 3 ans)
     - titres avec ARP reçue non encore réglés
     """
@@ -1462,8 +1462,12 @@ def dashboard_alerts() -> dict:
         SELECT COUNT(*) AS n FROM cheques
         WHERE COALESCE(type_effet, 'cheque') = 'traite'
           AND statut_cheque NOT IN ('regle', 'irrecouvrables')
-          AND COALESCE(date_echeance, '') != ''
-          AND date_echeance <= date('now', '+7 days')
+          AND COALESCE(NULLIF(date_echeance, ''), date_cheque, '') != ''
+          AND (
+            (COALESCE(acceptee, 1) = 1 AND (julianday('now') - julianday(COALESCE(NULLIF(date_echeance, ''), date_cheque))) BETWEEN 1065 AND 1095)
+            OR
+            (COALESCE(acceptee, 1) = 0 AND (julianday('now') - julianday(COALESCE(NULLIF(date_echeance, ''), date_cheque))) BETWEEN 335 AND 365)
+          )
     """)
     r_presc = query("""
         SELECT COUNT(*) AS n FROM cheques
@@ -1479,7 +1483,7 @@ def dashboard_alerts() -> dict:
           AND statut_cheque NOT IN ('regle', 'irrecouvrables')
     """)
     return {
-        "traites_echeance_7j": int(r_tr[0]["n"]) if r_tr else 0,
+        "traites_prescription_30j": int(r_tr[0]["n"]) if r_tr else 0,
         "cheques_prescription_30j": int(r_presc[0]["n"]) if r_presc else 0,
         "arp_non_regles": int(r_arp[0]["n"]) if r_arp else 0,
     }
