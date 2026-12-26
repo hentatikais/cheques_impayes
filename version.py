@@ -9,4 +9,4 @@ APP_VERSION = "1.0.0"
 
 # URL du dépôt GitHub utilisé par Velopack pour les mises à jour automatiques
 # Exemple : "https://github.com/<utilisateur>/cheques_impayes"
-GITHUB_REPO_URL = ""
+GITHUB_REPO_URL = "https://github.com/hentatikais/cheques_impayes"
