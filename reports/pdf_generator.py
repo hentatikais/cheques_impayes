@@ -357,7 +357,7 @@ def fiche_dossier(dossier_id: int, output_path: str):
     traites_dos = [c for c in chqs_dos if (c.get("type_effet") or "cheque").strip().lower() == "traite"]
     if traites_dos:
         story.append(Paragraph("DÉTAILS CAMBIAIRES — TRAITES / LETTRES DE CHANGE", styles["SectionHdr"]))
-        tr_rows = [["N° Traite", "Échéance", "Acceptée", "Avaliseur", "Protêt / Huissier", "Frais protêt", "Injonction de payer"]]
+        tr_rows: list[list[object]] = [["N° Traite", "Échéance", "Acceptée", "Avaliseur", "Protêt / Huissier", "Frais protêt", "Injonction de payer"]]
         for tr in traites_dos:
             prot_s = (
                 f"Oui {fmt_dt(tr.get('protet_date'))}" + (f" ({tr.get('huissier_nom')})" if tr.get("huissier_nom") else "")
