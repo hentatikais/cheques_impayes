@@ -20,6 +20,16 @@ Application desktop Windows en **Python / PySide6** avec base **SQLite embarqué
   - Import Excel (`.xlsx`) avec détection des fusions et trajectoires.
   - Export Excel (`.xlsx`) et CSV sécurisé des listes filtrées et du classement par société.
 
+## Téléchargement & Installation (Windows)
+
+Téléchargez la dernière version de l'installateur (**`ChequesImpayes-win-Setup.exe`**) depuis la page des releases :
+
+👉 **[Télécharger la dernière release](https://github.com/hentatikais/cheques_impayes/releases/latest)**
+
+- Installation sans droits administrateur dans `%LOCALAPPDATA%\ChequesImpayes`.
+- Mises à jour automatiques intégrées via **Velopack** (**📁 Fichier → 🔄 Vérifier les mises à jour…**).
+- Vos données (`cheques.db`, `backups/`, `app.log`) sont stockées séparément dans `%LOCALAPPDATA%\ChequesImpayes\data` et ne sont jamais écrasées lors d'une mise à jour.
+
 ## Démarrage rapide (développement)
 
 ```powershell

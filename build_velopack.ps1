@@ -32,7 +32,7 @@ $nuitkaArgs = @(
     "--python-flag=no_docstrings",
     "--python-flag=no_asserts",
     "--enable-plugin=pyside6",
-    "--include-qt-plugins=platforms,styles,imageformats,iconengines,printsupport",
+    "--include-qt-plugins=platforms,styles,imageformats,iconengines",
     "--include-data-dir=assets=assets",
     "--include-package=velopack",
     "--nofollow-import-to=tkinter",
