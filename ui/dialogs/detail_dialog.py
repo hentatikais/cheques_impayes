@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QScrollArea,
     QFrame, QTabWidget, QWidget, QFormLayout, QTableWidget,
     QTableWidgetItem, QHeaderView, QAbstractItemView, QSizePolicy,
-    QMessageBox,
+    QMessageBox, QComboBox,
 )
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont, QBrush, QColor, QKeySequence, QShortcut
@@ -28,22 +28,19 @@ class DetailDialog(QDialog):
         self.setWindowTitle("Détail dossier")
         self.setMinimumSize(900, 700)
         self._did = dossier_id
-        dids = list(dossier_ids) if dossier_ids else []
-        if len(dids) <= 1:
-            # Charger automatiquement les dossiers de la même boîte (ou tous les dossiers)
-            # pour permettre la navigation Précédent / Suivant même après une recherche ou depuis SRC
-            cur_dos = dao.query("SELECT boite_id FROM dossiers WHERE id=?", (dossier_id,))
-            boite_id = cur_dos[0].get("boite_id") if cur_dos else None
-            if boite_id is not None:
-                sibs = dao.query(
-                    "SELECT id FROM dossiers WHERE boite_id=? ORDER BY numero_dossier ASC, id ASC",
-                    (boite_id,),
-                )
-                dids = [int(r["id"]) for r in sibs]
-            if len(dids) <= 1:
-                all_d = dao.query("SELECT id FROM dossiers ORDER BY numero_dossier ASC, id ASC")
-                dids = [int(r["id"]) for r in all_d]
-        self._dids = dids or [dossier_id]
+        self._list_dids: list[int] = list(dossier_ids) if dossier_ids else []
+        self._box_dids: list[int] = self._load_box_sibling_ids(dossier_id)
+        # Si l'utilisateur ouvre depuis une recherche restreinte (<= 5 résultats) ou sans liste,
+        # naviguer directement dans toute la boîte (ex. BOITE5-018 -> BOITE5-019)
+        if len(self._list_dids) <= 5 and len(self._box_dids) > len(self._list_dids):
+            self._dids = list(self._box_dids)
+            self._nav_mode = "box"
+        elif self._list_dids:
+            self._dids = list(self._list_dids)
+            self._nav_mode = "list"
+        else:
+            self._dids = list(self._box_dids) if self._box_dids else [dossier_id]
+            self._nav_mode = "box"
         try:
             self._curr_idx = self._dids.index(dossier_id)
         except ValueError:
@@ -54,6 +51,19 @@ class DetailDialog(QDialog):
         QShortcut(QKeySequence("Alt+Right"), self, self._next_dossier)
         self._load()
         self._update_nav_buttons()
+
+    def _load_box_sibling_ids(self, dossier_id: int) -> list[int]:
+        cur_dos = dao.query("SELECT boite_id FROM dossiers WHERE id=?", (dossier_id,))
+        boite_id = cur_dos[0].get("boite_id") if cur_dos else None
+        if boite_id is not None:
+            sibs = dao.query(
+                "SELECT id FROM dossiers WHERE boite_id=? ORDER BY numero_dossier ASC, id ASC",
+                (boite_id,),
+            )
+            if len(sibs) > 1:
+                return [int(r["id"]) for r in sibs]
+        all_d = dao.query("SELECT id FROM dossiers ORDER BY numero_dossier ASC, id ASC")
+        return [int(r["id"]) for r in all_d]
 
     # ── Construction UI ───────────────────────────────────────────────────
     def _build_ui(self):
@@ -232,6 +242,22 @@ class DetailDialog(QDialog):
         fl.addWidget(self._btn_prev_dossier)
         fl.addWidget(self._lbl_nav_info)
         fl.addWidget(self._btn_next_dossier)
+
+        self._cmb_nav_scope = QComboBox()
+        self._cmb_nav_scope.setFixedHeight(30)
+        self._cmb_nav_scope.setStyleSheet(
+            "QComboBox{border:1px solid #CDD5E0;border-radius:6px;padding:2px 8px;font-size:8.5pt;background:white;color:#1A1A2E;}"
+        )
+        self._cmb_nav_scope.addItem(f"📦 Toute la boîte ({len(self._box_dids)})", "box")
+        if len(self._list_dids) > 1 and self._list_dids != self._box_dids:
+            self._cmb_nav_scope.addItem(f"📋 Liste filtrée ({len(self._list_dids)})", "list")
+        idx_scope = self._cmb_nav_scope.findData(self._nav_mode)
+        if idx_scope >= 0:
+            self._cmb_nav_scope.setCurrentIndex(idx_scope)
+        self._cmb_nav_scope.currentIndexChanged.connect(self._on_nav_scope_changed)
+        self._cmb_nav_scope.setVisible(self._cmb_nav_scope.count() > 1)
+        fl.addSpacing(8)
+        fl.addWidget(self._cmb_nav_scope)
         
         fl.addStretch()
         btn_close = SecondaryButton("Fermer"); btn_close.clicked.connect(self.accept)
@@ -1135,6 +1161,21 @@ class DetailDialog(QDialog):
                                     break
                 except Exception:
                     pass
+
+    def _on_nav_scope_changed(self):
+        mode = self._cmb_nav_scope.currentData()
+        self._nav_mode = str(mode or "box")
+        if self._nav_mode == "list" and self._list_dids:
+            self._dids = list(self._list_dids)
+        else:
+            self._box_dids = self._load_box_sibling_ids(self._did)
+            self._dids = list(self._box_dids) if self._box_dids else [self._did]
+        try:
+            self._curr_idx = self._dids.index(self._did)
+        except ValueError:
+            self._dids.insert(0, self._did)
+            self._curr_idx = 0
+        self._update_nav_buttons()
 
     def _update_nav_buttons(self):
         if len(self._dids) <= 1:
