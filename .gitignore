@@ -1,0 +1,36 @@
+# Base de données & données sensibles clients (NE JAMAIS COMMITER)
+cheques.db
+cheques.db-wal
+cheques.db-shm
+backups/
+*.db
+*.sqlite
+*.sqlite3
+*.xlsx
+*.xlsm
+*.xls
+*.csv
+*.pdf
+
+# Logs & fichiers temporaires
+app.log
+*.log
+scratch/
+
+# Python / Build / Velopack
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+build/
+dist/
+Releases/
+nupkg/
+*.egg-info/
+
+# IDE
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

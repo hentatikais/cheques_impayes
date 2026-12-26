@@ -1,0 +1,81 @@
+name: Build & Release Velopack (Windows)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Setup .NET 8 (pour vpk CLI)
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Install Python dependencies & Velopack CLI
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          dotnet tool install -g vpk
+
+      - name: Extract version
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if ($tag -match '^v(\d+\.\d+\.\d+.*)$') {
+            $v = $Matches[1]
+          } else {
+            $v = (python -c "import version; print(version.APP_VERSION)").Trim()
+          }
+          echo "version=$v" >> $env:GITHUB_OUTPUT
+          echo "Building version $v"
+
+      - name: Download previous release (delta updates)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          vpk download github --repoUrl "https://github.com/${{ github.repository }}" --token "${{ secrets.GITHUB_TOKEN }}" --outputDir Releases
+
+      - name: Build with PyInstaller
+        shell: pwsh
+        run: |
+          pyinstaller --clean --noconfirm cheques_impayes.spec
+
+      - name: Pack with Velopack
+        shell: pwsh
+        run: |
+          vpk pack `
+            --packId ChequesImpayes `
+            --packVersion "${{ steps.ver.outputs.version }}" `
+            --packDir dist\ChequesImpayes `
+            --mainExe ChequesImpayes.exe `
+            --packTitle "Gestion Chèques Impayés" `
+            --outputDir Releases
+
+      - name: Upload GitHub Release via Velopack
+        shell: pwsh
+        run: |
+          vpk upload github `
+            --repoUrl "https://github.com/${{ github.repository }}" `
+            --token "${{ secrets.GITHUB_TOKEN }}" `
+            --outputDir Releases `
+            --tag "v${{ steps.ver.outputs.version }}" `
+            --releaseName "v${{ steps.ver.outputs.version }}" `
+            --publish

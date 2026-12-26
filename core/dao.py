@@ -1,0 +1,2069 @@
+"""
+core/dao.py — DAO pour le modèle 1 DOSSIER / N CHÈQUES
+"""
+from __future__ import annotations
+import hashlib
+import hmac
+import json
+import logging
+import secrets
+from datetime import date, datetime
+from core.database import query, execute, executemany, DB, fts_insert
+from core import session
+
+log = logging.getLogger(__name__)
+
+def enregistrer_action(dossier_id: int, type_action: str, agent: str = "", resultat: str = "", montant: float = 0, notes: str = "") -> int:
+    """Enregistre une action dans l'historique du dossier."""
+    if not agent:
+        agent = session.get_agent()
+    return execute("""
+        INSERT INTO actions (dossier_id, type_action, agent, resultat, montant, notes)
+        VALUES (?, ?, ?, ?, ?, ?)
+    """, (dossier_id, type_action, agent, resultat, montant, notes))
+
+def list_actions(dossier_id: int) -> list[dict]:
+    """Récupère l' historique des actions d'un dossier."""
+    return query("SELECT * FROM actions WHERE dossier_id = ? ORDER BY date_action DESC", (dossier_id,))
+
+
+def normalize_numero_cheque(num: str | None, type_effet: str = "cheque") -> str:
+    """Formate un N° de chèque numérique sur 7 chiffres (complété par des 0 à gauche).
+    Pour une traite (lettre de change), la référence est conservée telle quelle.
+    """
+    s = (num or "").strip()
+    if (type_effet or "cheque") == "traite":
+        return s
+    if s and s.isdigit() and len(s) < 7:
+        return s.zfill(7)
+    return s
+
+
+def legal_info_effet(chq: dict) -> dict:
+    """Calcule le régime juridique tunisien (Code de commerce / Loi n° 2024-41) d'un effet."""
+    from datetime import timedelta
+    type_effet = (chq.get("type_effet") or "cheque").strip().lower()
+    montant = float(chq.get("montant") or 0)
+    dt_em_str = str(chq.get("date_cheque") or "")[:10]
+    dt_pr_str = str(chq.get("date_presentation") or "")[:10]
+    dt_ec_str = str(chq.get("date_echeance") or "")[:10]
+    dt_pt_str = str(chq.get("protet_date") or "")[:10]
+    acceptee = bool(chq.get("acceptee", 1))
+    sans_protet = bool(chq.get("sans_protet", 0))
+    today = date.today()
+
+    def _parse(s: str) -> date | None:
+        if len(s) < 10:
+            return None
+        try:
+            return datetime.strptime(s[:10], "%Y-%m-%d").date()
+        except ValueError:
+            return None
+
+    dt_em = _parse(dt_em_str)
+    dt_pr = _parse(dt_pr_str)
+    dt_ec = _parse(dt_ec_str)
+    dt_pt = _parse(dt_pt_str)
+
+    try:
+        seuil_penal = float(get_param("seuil_penal_cheque", 5000) or 5000)
+    except Exception:
+        seuil_penal = 5000.0
+    try:
+        plafond_dt = float(get_param("plafond_cheque_dt", 30000) or 30000)
+    except Exception:
+        plafond_dt = 30000.0
+    loi_date_str = str(get_param("date_entree_loi_2024", "2025-02-02") or "2025-02-02")[:10]
+
+    if type_effet == "traite":
+        base_int = dt_ec or dt_em
+        if acceptee:
+            duree_j = 1095
+            base_presc = dt_ec or dt_em
+            article = "Art. 335 C.com (3 ans contre l'accepteur)"
+            regime = "traite_acceptee"
+            regime_label = "Traite acceptée — Intérêts dès l'échéance (art. 311 C.com)"
+        else:
+            duree_j = 365
+            base_presc = (dt_pt or dt_ec or dt_em) if not sans_protet else (dt_ec or dt_em)
+            article = "Art. 335 C.com (1 an contre tireur / endosseurs)"
+            regime = "traite_non_acceptee"
+            regime_label = "Traite non acceptée — Intérêts dès l'échéance (art. 311 C.com)"
+        restant = max(0, duree_j - (today - base_presc).days) if base_presc else duree_j
+        return {
+            "type_effet": "traite",
+            "regime": regime,
+            "regime_label": regime_label,
+            "alerte_plafond": False,
+            "date_depart_interets": base_int.isoformat() if base_int else "",
+            "prescription_jours": duree_j,
+            "prescription_restants": restant,
+            "prescription_article": article,
+        }
+
+    # Chèque (Code de commerce + Loi n° 2024-41 + CPP + COC)
+    is_post_loi = bool(dt_em_str and dt_em_str >= loi_date_str)
+    deja_verse = bool(chq.get("attestation") or dt_pr is not None)
+    base_int = dt_pr or dt_em
+    if deja_verse:
+        base_presc = dt_pr or dt_em
+        if is_post_loi and montant <= seuil_penal:
+            duree_j = 5475  # 15 ans action civile (art. 402 COC)
+            article = "Art. 398 al. 3 C.com / art. 402 COC (15 ans — action civile)"
+        else:
+            duree_j = 1095  # 3 ans action pénale (art. 5 CPP)
+            article = "Art. 5 CPP (3 ans — action pénale) ; 15 ans au civil (art. 402 COC)"
+    else:
+        base_presc = dt_em + timedelta(days=8) if dt_em else None
+        duree_j = 180  # 6 mois recours cambiaire si non encore versé
+        article = "Art. 398 C.com (6 mois cambiaire avant rejet ; 3 ans pénal / 15 ans civil après rejet)"
+    restant = max(0, duree_j - (today - base_presc).days) if base_presc else duree_j
+    alerte_plafond = is_post_loi and montant > plafond_dt
+    if alerte_plafond:
+        regime = "plafond_depasse"
+        regime_label = f"Dépasse le plafond légal de {plafond_dt:,.0f} DT (Loi 2024-41)".replace(",", " ")
+    elif not is_post_loi and montant > plafond_dt:
+        regime = "ancien_cheque"
+        regime_label = f"Chèque antérieur au {loi_date_str} (> {plafond_dt:,.0f} DT autorisé)".replace(",", " ")
+    elif montant <= seuil_penal:
+        regime = "civil_loi_2024"
+        regime_label = f"Recours civil uniquement (≤ {seuil_penal:,.0f} DT — Loi 2024-41)".replace(",", " ")
+    else:
+        regime = "penal_loi_2024"
+        regime_label = f"Régime pénal / conciliation possible (> {seuil_penal:,.0f} DT — Loi 2024-41)".replace(",", " ")
+
+    return {
+        "type_effet": "cheque",
+        "regime": regime,
+        "regime_label": regime_label,
+        "alerte_plafond": alerte_plafond,
+        "date_depart_interets": base_int.isoformat() if base_int else "",
+        "prescription_jours": duree_j,
+        "prescription_restants": restant,
+        "prescription_article": article,
+    }
+
+
+def _fmt_date(val) -> str:
+    if val is None: return ""
+    if isinstance(val, (date, datetime)): return val.isoformat()[:10]
+    s = str(val).strip()
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
+        try: return datetime.strptime(s[:10], fmt).strftime("%Y-%m-%d")
+        except ValueError: pass
+    return s[:10] if s else ""
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# DÉBITEURS
+# ═════════════════════════════════════════════════════════════════════════════
+
+def list_debiteurs(search: str | None = None) -> list[dict]:
+    where, params = ["1=1"], []
+    if search:
+        s = f"%{search}%"
+        where.append("(raison_sociale LIKE ? OR telephone LIKE ? OR matricule_fiscal LIKE ?)")
+        params += [s, s, s]
+    return query(
+        f"SELECT * FROM debiteurs WHERE {' AND '.join(where)} "
+        "ORDER BY raison_sociale LIMIT 2000", params)
+
+
+def get_debiteur(debiteur_id: int) -> dict | None:
+    r = query("SELECT * FROM debiteurs WHERE id=?", (debiteur_id,))
+    return r[0] if r else None
+
+
+def find_or_create_debiteur(raison_sociale: str, telephone: str = "",
+                             telephone2: str = "", banque: str = "") -> int:
+    rs = raison_sociale.strip().upper()
+    # Chercher par nom exact (insensible à la casse)
+    r = query("SELECT id FROM debiteurs WHERE upper(raison_sociale)=?", (rs,))
+    if r:
+        return r[0]["id"]
+    return create_debiteur({
+        "raison_sociale": raison_sociale.strip(),
+        "telephone": telephone, "telephone2": telephone2,
+        "banque": banque,
+        "type_personne":"physique","matricule_fiscal":"","cin":"",
+        "gerant":"","email":"","adresse":"","gouvernorat":"",
+        "agence_bancaire":"","secteur":"","risque":"faible","notes":"",
+    })
+
+
+def create_debiteur(data: dict) -> int:
+    return execute("""
+        INSERT INTO debiteurs (raison_sociale, type_personne, matricule_fiscal,
+            cin, gerant, telephone, telephone2, email, adresse, gouvernorat,
+            banque, agence_bancaire, secteur, risque, notes)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    """, (
+        data.get("raison_sociale",""),   data.get("type_personne","physique"),
+        data.get("matricule_fiscal",""), data.get("cin",""),
+        data.get("gerant",""),           data.get("telephone",""),
+        data.get("telephone2",""),       data.get("email",""),
+        data.get("adresse",""),          data.get("gouvernorat",""),
+        data.get("banque",""),           data.get("agence_bancaire",""),
+        data.get("secteur",""),          data.get("risque","faible"),
+        data.get("notes",""),
+    ))
+
+
+def update_debiteur(debiteur_id: int, data: dict):
+    allowed = {"raison_sociale","type_personne","matricule_fiscal","cin","gerant",
+               "telephone","telephone2","email","adresse","gouvernorat","banque",
+               "agence_bancaire","secteur","risque","notes"}
+    cols = {k: v for k, v in data.items() if k in allowed}
+    if not cols: return
+    sets = ", ".join(f"{k}=?" for k in cols)
+    execute(f"UPDATE debiteurs SET {sets}, updated_at=strftime('%Y-%m-%dT%H:%M:%S','now') WHERE id=?",
+            list(cols.values()) + [debiteur_id])
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# DOSSIERS
+# ═════════════════════════════════════════════════════════════════════════════
+
+def next_numero_dossier(prefix: str = "CI", annee: int | None = None) -> str:
+    if annee is None: annee = date.today().year
+    r = query("SELECT COUNT(*)+1 AS n FROM dossiers WHERE prefix=? AND substr(created_at,1,4)=?",
+              (prefix, str(annee)))
+    n = r[0]["n"] if r else 1
+    return f"{prefix}-{annee}-{str(n).zfill(4)}"
+
+
+def list_dossiers(statut: str | None = None, search: str | None = None,
+                  boite_id: int | None = None,
+                  limit: int = 200, offset: int = 0,
+                  emplacement_physique: str | None = None,
+                  order_by: str | None = None,
+                  societe_id: int | None = None,
+                  certificat_paiement: int | None = None) -> list[dict]:
+    # FTS si recherche texte
+    fts_ids = None
+    if search and len(search.strip()) >= 2:
+        from core.database import fts_search
+        fts_ids = fts_search(search.strip())
+        if not fts_ids:
+            fts_ids = None   # fallback LIKE
+
+    where, params = ["1=1"], []
+    if statut and statut != "tous":
+        where.append("statut=?"); params.append(statut)
+    if boite_id:
+        where.append("boite_id=?"); params.append(boite_id)
+    if emplacement_physique:
+        where.append("emplacements LIKE ?"); params.append(f"%{emplacement_physique}%")
+    if societe_id is not None:
+        if societe_id == -1:
+            where.append("EXISTS (SELECT 1 FROM cheques ch WHERE ch.dossier_id = v_dossiers.id AND ch.societe_id IS NULL)")
+        else:
+            where.append("EXISTS (SELECT 1 FROM cheques ch WHERE ch.dossier_id = v_dossiers.id AND ch.societe_id = ?)")
+            params.append(societe_id)
+    if certificat_paiement is not None:
+        if certificat_paiement == 1:
+            where.append("EXISTS (SELECT 1 FROM cheques ch WHERE ch.dossier_id = v_dossiers.id AND COALESCE(ch.certificat_paiement, 0) = 1)")
+        else:
+            where.append("NOT EXISTS (SELECT 1 FROM cheques ch WHERE ch.dossier_id = v_dossiers.id AND COALESCE(ch.certificat_paiement, 0) = 1)")
+    if fts_ids is not None:
+        where.append(f"id IN ({','.join('?'*len(fts_ids))})")
+        params.extend(fts_ids)
+    elif search:
+        s = f"%{search}%"
+        where.append("(raison_sociale LIKE ? OR numero_dossier LIKE ? OR boite_code LIKE ? OR chemise LIKE ? OR id IN (SELECT dossier_id FROM cheques WHERE numero_cheque LIKE ?))")
+        params += [s, s, s, s, s]
+    params += [limit, offset]
+
+    order_clause = "priorite_score DESC, date_premier_cheque ASC"
+    if order_by:
+        allowed = {
+            "numero_dossier", "raison_sociale", "nb_cheques", "montant_total",
+            "date_premier_cheque", "anciennete_jours", "interets_courus",
+            "statut", "priorite_score", "boite_code", "total_creance",
+            "societes_cheques", "nb_certificats_paiement",
+        }
+        parts = order_by.strip().split()
+        if len(parts) >= 1 and parts[0] in allowed:
+            direction = "ASC"
+            if len(parts) >= 2 and parts[1].upper() in ("ASC", "DESC"):
+                direction = parts[1].upper()
+            order_clause = f"{parts[0]} {direction}"
+            if parts[0] != "numero_dossier":
+                order_clause += ", numero_dossier ASC"
+
+    return query(f"""
+        SELECT id, numero_dossier, prefix, statut, boite_id,
+               societes_cheques, nb_certificats_paiement,
+               certificat_paiement, certificat_paiement_date, certificat_paiement_ref,
+               raison_sociale, telephone, risque, boite_code,
+               nb_cheques, nb_traites, nb_cheques_civils, nb_cheques_plafond_depasse,
+               types_effets, montant_total, date_premier_cheque,
+               date_dernier_cheque, anciennete_jours,
+               jours_avant_prescription, interets_courus,
+               total_creance, priorite_score,
+               next_action_date, next_action_type,
+               agent_responsable, derniere_action, banques
+        FROM v_dossiers
+        WHERE {' AND '.join(where)}
+        ORDER BY {order_clause}
+        LIMIT ? OFFSET ?
+    """, params)
+
+
+def get_dossier(dossier_id: int) -> dict | None:
+    r = query("SELECT * FROM v_dossiers WHERE id=?", (dossier_id,))
+    return r[0] if r else None
+
+
+def count_dossiers(
+    statut: str | None = None,
+    certificat_paiement: int | None = None,
+    societe_id: int | None = None,
+) -> int:
+    where, params = ["1=1"], []
+    if statut and statut != "tous":
+        where.append("statut=?"); params.append(statut)
+    if societe_id is not None:
+        if societe_id == -1:
+            where.append("EXISTS (SELECT 1 FROM cheques ch WHERE ch.dossier_id = dossiers.id AND ch.societe_id IS NULL)")
+        else:
+            where.append("EXISTS (SELECT 1 FROM cheques ch WHERE ch.dossier_id = dossiers.id AND ch.societe_id = ?)")
+            params.append(societe_id)
+    if certificat_paiement is not None:
+        if certificat_paiement == 1:
+            where.append("EXISTS (SELECT 1 FROM cheques ch WHERE ch.dossier_id = dossiers.id AND COALESCE(ch.certificat_paiement, 0) = 1)")
+        else:
+            where.append("NOT EXISTS (SELECT 1 FROM cheques ch WHERE ch.dossier_id = dossiers.id AND COALESCE(ch.certificat_paiement, 0) = 1)")
+    r = query(f"SELECT COUNT(*) AS n FROM dossiers WHERE {' AND '.join(where)}", params)
+    return r[0]["n"] if r else 0
+
+
+def create_dossier(data: dict) -> int:
+    did = execute("""
+        INSERT INTO dossiers (
+            numero_dossier, prefix, debiteur_id, boite_id, statut,
+            taux_interet, ref_bordereau, src_nom, src_ref, src_commission_pct,
+            src_date_mandat, irr_motif, irr_date, chemise, emplacement_physique,
+            agent_responsable, notes_internes, source_feuille, tribunal,
+            certificat_paiement, certificat_paiement_date, certificat_paiement_ref
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    """, (
+        data.get("numero_dossier"),
+        data.get("prefix","CI"),
+        data.get("debiteur_id"),
+        data.get("boite_id"),
+        data.get("statut","impaye"),
+        data.get("taux_interet", 8.0),
+        data.get("ref_bordereau",""),
+        data.get("src_nom",""),
+        data.get("src_ref",""),
+        data.get("src_commission_pct", 0),
+        _fmt_date(data.get("src_date_mandat")),
+        data.get("irr_motif",""),
+        _fmt_date(data.get("irr_date")),
+        data.get("chemise",""),
+        data.get("emplacement_physique",""),
+        data.get("agent_responsable",""),
+        data.get("notes_internes",""),
+        data.get("source_feuille",""),
+        data.get("tribunal",""),
+        1 if data.get("certificat_paiement") else 0,
+        _fmt_date(data.get("certificat_paiement_date")),
+        data.get("certificat_paiement_ref",""),
+    ))
+    return did
+
+
+def create_dossier_complet(data: dict, cheques: list[dict]) -> int:
+    """Crée un dossier complet (dossier, historique, chèques) dans une transaction atomique."""
+    from core.database import DB
+    with DB() as conn:
+        # 0. Vérification des doublons d'effets (par type_effet)
+        for chq in cheques:
+            t_eff = (chq.get("type_effet") or "cheque").strip().lower()
+            chq["type_effet"] = t_eff
+            num_norm = normalize_numero_cheque(chq.get("numero"), type_effet=t_eff)
+            chq["numero"] = num_norm
+            if t_eff == "cheque" and num_norm and num_norm.isdigit() and len(num_norm) == 7:
+                res = conn.execute(
+                    "SELECT id, dossier_id FROM cheques "
+                    "WHERE COALESCE(type_effet,'cheque')='cheque' AND ("
+                    "  numero_cheque=? OR ("
+                    "    trim(numero_cheque) != '' AND length(trim(numero_cheque)) < 7 "
+                    "    AND trim(numero_cheque) NOT GLOB '*[^0-9]*' "
+                    "    AND printf('%07d', CAST(trim(numero_cheque) AS INTEGER)) = ?"
+                    "  )"
+                    ")",
+                    (num_norm, num_norm),
+                ).fetchone()
+            elif num_norm:
+                res = conn.execute(
+                    "SELECT id, dossier_id FROM cheques WHERE COALESCE(type_effet,'cheque')=? AND numero_cheque=?",
+                    (t_eff, num_norm),
+                ).fetchone()
+            else:
+                res = None
+            if res:
+                lbl_eff = "La traite" if t_eff == "traite" else "Le chèque"
+                raise ValueError(f"{lbl_eff} N° {num_norm} existe déjà dans la base !")
+        
+        # 1. Insertion du dossier
+        cur = conn.execute("""
+            INSERT INTO dossiers (
+                numero_dossier, prefix, debiteur_id, boite_id, statut,
+                taux_interet, ref_bordereau, src_nom, src_ref, src_commission_pct,
+                src_date_mandat, irr_motif, irr_date, chemise, emplacement_physique,
+                agent_responsable, notes_internes, source_feuille, tribunal,
+                certificat_paiement, certificat_paiement_date, certificat_paiement_ref
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        """, (
+            data.get("numero_dossier"),
+            data.get("prefix","CI"),
+            data.get("debiteur_id"),
+            data.get("boite_id"),
+            data.get("statut","impaye"),
+            data.get("taux_interet", 8.0),
+            data.get("ref_bordereau",""),
+            data.get("src_nom",""),
+            data.get("src_ref",""),
+            data.get("src_commission_pct", 0),
+            _fmt_date(data.get("src_date_mandat")),
+            data.get("irr_motif",""),
+            _fmt_date(data.get("irr_date")),
+            data.get("chemise",""),
+            data.get("emplacement_physique",""),
+            data.get("agent_responsable",""),
+            data.get("notes_internes",""),
+            data.get("source_feuille",""),
+            data.get("tribunal",""),
+            1 if data.get("certificat_paiement") else 0,
+            _fmt_date(data.get("certificat_paiement_date")),
+            data.get("certificat_paiement_ref",""),
+        ))
+        did = cur.lastrowid
+        
+        # 2. Insertion de l'historique
+        conn.execute("""
+            INSERT INTO historique_numeros
+                (dossier_id, numero, type_numero, source, notes)
+            VALUES (?,?,?,?,?)
+        """, (did, data.get("numero_dossier"), "interne", "Création manuelle", "Classement initial"))
+
+        # 3. Insertion des chèques / traites
+        for chq in cheques:
+            c_cert = 1 if chq.get("certificat_paiement") else 0
+            t_eff = (chq.get("type_effet") or "cheque").strip().lower()
+            conn.execute("""
+                INSERT INTO cheques (dossier_id, numero_cheque, banque, montant,
+                                     date_cheque, motif_refus, attestation, notes, societe_id,
+                                     certificat_paiement, certificat_paiement_date, certificat_paiement_ref,
+                                     type_effet, date_presentation, date_echeance, acceptee,
+                                     avaliseur, sans_protet, protet_recu, protet_date, huissier_nom, rib_tire)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """, (did, chq["numero"], chq["banque"], chq["montant"], chq["date_cheque"],
+                  chq.get("motif",""), 1 if chq.get("attestation") else 0, chq.get("notes",""),
+                  chq.get("societe_id"),
+                  c_cert,
+                  _fmt_date(chq.get("certificat_paiement_date")) if c_cert else "",
+                  chq.get("certificat_paiement_ref", "") if c_cert else "",
+                  t_eff,
+                  _fmt_date(chq.get("date_presentation")),
+                  _fmt_date(chq.get("date_echeance")),
+                  1 if chq.get("acceptee", 1) else 0,
+                  (chq.get("avaliseur") or "").strip(),
+                  1 if chq.get("sans_protet") else 0,
+                  1 if chq.get("protet_recu") else 0,
+                  _fmt_date(chq.get("protet_date")) if chq.get("protet_recu") else "",
+                  (chq.get("huissier_nom") or "").strip() if chq.get("protet_recu") else "",
+                  (chq.get("rib_tire") or "").strip()))
+        
+        return did if did is not None else 0
+
+def update_dossier(dossier_id: int, data: dict):
+    allowed = {
+        "statut","sous_statut","priorite_score","next_action_date","next_action_type",
+        "src_nom","src_ref","src_commission_pct","src_date_mandat","ref_bordereau",
+        "avocat_nom","tribunal","ref_judiciaire","date_injonction",
+        "accord_montant","accord_date","accord_rabais_pct",
+        "irr_motif","irr_date","irr_pieces",
+        "boite_id","chemise","emplacement_physique",
+        "certificat_paiement","certificat_paiement_date","certificat_paiement_ref",
+        "plainte_penale","plainte_date","plainte_ref",
+        "agent_responsable","notes_internes","taux_interet","debiteur_id",
+    }
+    cols = {k: v for k, v in data.items() if k in allowed}
+    if not cols: return
+    sets = ", ".join(f"{k}=?" for k in cols)
+    execute(f"UPDATE dossiers SET {sets}, updated_at=strftime('%Y-%m-%dT%H:%M:%S','now') WHERE id=?",
+            list(cols.values()) + [dossier_id])
+
+
+def update_statut(dossier_id: int, statut: str, sous_statut: str = ""):
+    execute("UPDATE dossiers SET statut=?, sous_statut=? WHERE id=?",
+            (statut, sous_statut, dossier_id))
+    
+    # Synchronisation des chèques avec le statut global
+    if statut in ('regle', 'irrecouvrables'):
+        execute("UPDATE cheques SET statut_cheque=? WHERE dossier_id=? AND statut_cheque NOT IN ('regle', 'irrecouvrables')", (statut, dossier_id))
+    elif statut == 'impaye':
+        # Revenir à impayé uniquement si aucun vrai paiement partiel/total n'a été fait
+        execute("UPDATE cheques SET statut_cheque='impaye' WHERE dossier_id=? AND statut_cheque IN ('regle', 'irrecouvrables') AND COALESCE(montant_rembourse,0) = 0", (dossier_id,))
+
+def update_score(dossier_id: int, score: int):
+    execute("UPDATE dossiers SET priorite_score=? WHERE id=?", (score, dossier_id))
+
+
+def log_audit(
+    action: str,
+    entity_type: str,
+    entity_id: int | None = None,
+    details: str = "",
+    agent_nom: str = "",
+) -> None:
+    """Enregistre un événement sensible dans le journal d'audit (ne bloque jamais l'opération)."""
+    try:
+        agent = agent_nom or session.get_agent() or "Système"
+        execute(
+            "INSERT INTO audit_log (agent_nom, action, entity_type, entity_id, details) VALUES (?,?,?,?,?)",
+            (agent, action, entity_type, entity_id, details[:500]),
+        )
+    except Exception as e:
+        log.warning(f"log_audit échoué ({action} {entity_type}#{entity_id}): {e}")
+
+
+def list_audit_logs(
+    limit: int = 300,
+    search: str | None = None,
+    action: str | None = None,
+) -> list[dict]:
+    """Retourne les entrées récentes du journal d'audit."""
+    where, params = ["1=1"], []
+    if action:
+        where.append("action = ?")
+        params.append(action)
+    if search:
+        s = f"%{search}%"
+        where.append("(agent_nom LIKE ? OR action LIKE ? OR entity_type LIKE ? OR details LIKE ?)")
+        params.extend([s, s, s, s])
+    params.append(limit)
+    return query(
+        f"SELECT * FROM audit_log WHERE {' AND '.join(where)} ORDER BY id DESC LIMIT ?",
+        tuple(params),
+    )
+
+
+def delete_dossier(dossier_id: int):
+    r = query("SELECT numero_dossier FROM dossiers WHERE id=?", (dossier_id,))
+    num = r[0]["numero_dossier"] if r else str(dossier_id)
+    execute("DELETE FROM dossiers WHERE id=?", (dossier_id,))
+    log_audit("DOSSIER_SUPPR", "dossier", dossier_id, f"Suppression dossier {num}")
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# CHÈQUES (du dossier)
+# ═════════════════════════════════════════════════════════════════════════════
+
+def list_cheques(dossier_id: int) -> list[dict]:
+    return query("""
+        SELECT c.*, s.nom AS societe_nom
+        FROM cheques c
+        LEFT JOIN societes s ON c.societe_id = s.id
+        WHERE c.dossier_id=?
+        ORDER BY c.date_cheque ASC
+    """, (dossier_id,))
+
+
+def get_cheque(cheque_id: int) -> dict | None:
+    """Récupère les détails d'un chèque avec les infos du débiteur."""
+    r = query("""
+        SELECT c.*, d.numero_dossier, d.taux_interet, d.irr_motif,
+               de.raison_sociale, de.matricule_fiscal, de.cin,
+               s.nom AS societe_nom
+        FROM cheques c
+        JOIN dossiers d ON c.dossier_id = d.id
+        JOIN debiteurs de ON d.debiteur_id = de.id
+        LEFT JOIN societes s ON c.societe_id = s.id
+        WHERE c.id = ?
+    """, (cheque_id,))
+    return r[0] if r else None
+
+
+def list_cheques_impayes(search: str | None = None) -> list[dict]:
+    """Liste les chèques impayés non encore en SRC."""
+    where = ["c.statut_cheque = 'impaye'", "c.is_src = 0"]
+    params = []
+    if search:
+        s = f"%{search}%"
+        where.append("(c.numero_cheque LIKE ? OR de.raison_sociale LIKE ?)")
+        params += [s, s]
+    
+    return query(f"""
+        SELECT c.*, d.numero_dossier, de.raison_sociale
+        FROM cheques c
+        JOIN dossiers d ON c.dossier_id = d.id
+        JOIN debiteurs de ON d.debiteur_id = de.id
+        WHERE {' AND '.join(where)}
+        ORDER BY c.date_cheque ASC
+    """, params)
+
+
+def add_cheque(dossier_id: int, numero: str, banque: str, montant: float,
+               date_cheque: str, motif: str = "", attestation: bool = False,
+               notes: str = "", societe_id: int | None = None,
+               certificat_paiement: bool = False,
+               certificat_paiement_date: str = "",
+               certificat_paiement_ref: str = "",
+               type_effet: str = "cheque",
+               date_presentation: str = "",
+               date_echeance: str = "",
+               acceptee: bool = True,
+               avaliseur: str = "",
+               sans_protet: bool = False,
+               protet_recu: bool = False,
+               protet_date: str = "",
+               huissier_nom: str = "",
+               rib_tire: str = "") -> int:
+    c_cert = 1 if certificat_paiement else 0
+    c_dt = _fmt_date(certificat_paiement_date) if c_cert else ""
+    c_ref = (certificat_paiement_ref or "").strip() if c_cert else ""
+    t_eff = (type_effet or "cheque").strip().lower()
+    num_norm = normalize_numero_cheque(numero, type_effet=t_eff)
+    with DB() as conn:
+        cur = conn.execute("""
+            INSERT INTO cheques (dossier_id, numero_cheque, banque, montant,
+                                 date_cheque, motif_refus, attestation, notes, societe_id,
+                                 certificat_paiement, certificat_paiement_date, certificat_paiement_ref,
+                                 type_effet, date_presentation, date_echeance, acceptee,
+                                 avaliseur, sans_protet, protet_recu, protet_date, huissier_nom, rib_tire)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        """, (dossier_id, num_norm, banque, montant, date_cheque,
+              motif, 1 if attestation else 0, notes, societe_id,
+              c_cert, c_dt, c_ref,
+              t_eff,
+              _fmt_date(date_presentation),
+              _fmt_date(date_echeance),
+              1 if acceptee else 0,
+              (avaliseur or "").strip(),
+              1 if sans_protet else 0,
+              1 if protet_recu else 0,
+              _fmt_date(protet_date) if protet_recu else "",
+              (huissier_nom or "").strip() if protet_recu else "",
+              (rib_tire or "").strip()))
+        # Si le dossier était marqué comme "regle", on le repasse en "impaye"
+        conn.execute("UPDATE dossiers SET statut='impaye', updated_at=strftime('%Y-%m-%dT%H:%M:%S','now') WHERE id=? AND statut='regle'", (dossier_id,))
+        return cur.lastrowid if cur.lastrowid is not None else 0
+
+
+def update_cheque(cheque_id: int, data: dict):
+    allowed = {"numero_cheque","banque","montant","date_cheque",
+               "motif_refus","attestation","statut_cheque","notes",
+               "montant_rembourse","remise_principal","date_remboursement",
+               "arp_recue","arp_date","arp_ref","societe_id",
+               "certificat_paiement","certificat_paiement_date","certificat_paiement_ref",
+               "type_effet","date_presentation","date_echeance","acceptee",
+               "avaliseur","sans_protet","protet_recu","protet_date","huissier_nom","rib_tire"}
+    cols = {k: v for k, v in data.items() if k in allowed}
+    if not cols: return
+    # Récupérer dossier_id, type_effet et champs sensibles avant la mise à jour
+    r = query(
+        "SELECT dossier_id, type_effet, numero_cheque, montant, statut_cheque, certificat_paiement FROM cheques WHERE id=?",
+        (cheque_id,),
+    )
+    old = r[0] if r else {}
+    dossier_id = old.get("dossier_id")
+    t_eff = str(cols.get("type_effet") or old.get("type_effet") or "cheque").strip().lower()
+    if "type_effet" in cols:
+        cols["type_effet"] = t_eff
+    if "numero_cheque" in cols:
+        cols["numero_cheque"] = normalize_numero_cheque(cols["numero_cheque"], type_effet=t_eff)
+    sets = ", ".join(f"{k}=?" for k in cols)
+    
+    with DB() as conn:
+        conn.execute(f"UPDATE cheques SET {sets} WHERE id=?",
+                     list(cols.values()) + [cheque_id])
+        
+        if dossier_id:
+            # Vérifier si tous les titres actifs du dossier sont réglés (hors irrécouvrables)
+            remaining = conn.execute(
+                "SELECT COUNT(*) FROM cheques WHERE dossier_id=? AND statut_cheque NOT IN ('regle','irrecouvrables')",
+                (dossier_id,)
+            ).fetchone()[0]
+            has_regle = conn.execute(
+                "SELECT COUNT(*) FROM cheques WHERE dossier_id=? AND statut_cheque='regle'",
+                (dossier_id,)
+            ).fetchone()[0]
+
+            if remaining > 0:
+                d_stat = conn.execute("SELECT statut FROM dossiers WHERE id=?", (dossier_id,)).fetchone()
+                if d_stat and d_stat[0] == 'regle':
+                    conn.execute("UPDATE dossiers SET statut='impaye', updated_at=strftime('%Y-%m-%dT%H:%M:%S','now') WHERE id=?", (dossier_id,))
+            elif has_regle > 0:
+                conn.execute("UPDATE dossiers SET statut='regle', updated_at=strftime('%Y-%m-%dT%H:%M:%S','now') WHERE id=?", (dossier_id,))
+
+    # Journalisation d'audit pour les modifications sensibles
+    num_chq = cols.get("numero_cheque") or old.get("numero_cheque") or str(cheque_id)
+    changes = []
+    if "montant" in cols and abs(float(cols["montant"] or 0) - float(old.get("montant") or 0)) >= 0.001:
+        changes.append(f"montant {float(old.get('montant') or 0):.3f} → {float(cols['montant'] or 0):.3f} DT")
+    if "statut_cheque" in cols and cols["statut_cheque"] != old.get("statut_cheque"):
+        changes.append(f"statut {old.get('statut_cheque')} → {cols['statut_cheque']}")
+    if changes:
+        log_audit("CHEQUE_MODIF", "cheque", cheque_id, f"Titre N°{num_chq} (dossier #{dossier_id}) : " + ", ".join(changes))
+    if "certificat_paiement" in cols and int(cols["certificat_paiement"] or 0) == 1 and int(old.get("certificat_paiement") or 0) == 0:
+        ref_c = cols.get("certificat_paiement_ref") or ""
+        log_audit("CERTIFICAT_DELIVRE", "cheque", cheque_id, f"Certificat délivré pour titre N°{num_chq} (dossier #{dossier_id})" + (f" · Réf {ref_c}" if ref_c else ""))
+
+
+def delete_cheque(cheque_id: int):
+    # Récupérer le dossier_id avant la suppression
+    r = query("SELECT dossier_id, numero_cheque, montant FROM cheques WHERE id=?", (cheque_id,))
+    dossier_id = r[0]["dossier_id"] if r else None
+    num_chq = r[0]["numero_cheque"] if r else ""
+    mt_chq = float(r[0]["montant"] or 0) if r else 0.0
+    
+    with DB() as conn:
+        conn.execute("DELETE FROM cheques WHERE id=?", (cheque_id,))
+        
+        if dossier_id:
+            # Vérifier s'il reste des titres actifs
+            rows = conn.execute("SELECT statut_cheque FROM cheques WHERE dossier_id=?", (dossier_id,)).fetchall()
+            if rows:
+                remaining = sum(1 for row in rows if row[0] not in ('regle', 'irrecouvrables'))
+                has_regle = any(row[0] == 'regle' for row in rows)
+                if remaining == 0 and has_regle:
+                    conn.execute("UPDATE dossiers SET statut='regle', updated_at=strftime('%Y-%m-%dT%H:%M:%S','now') WHERE id=?", (dossier_id,))
+                elif remaining > 0:
+                    d_stat = conn.execute("SELECT statut FROM dossiers WHERE id=?", (dossier_id,)).fetchone()
+                    if d_stat and d_stat[0] == 'regle':
+                        conn.execute("UPDATE dossiers SET statut='impaye', updated_at=strftime('%Y-%m-%dT%H:%M:%S','now') WHERE id=?", (dossier_id,))
+    log_audit("CHEQUE_SUPPR", "cheque", cheque_id, f"Suppression titre N°{num_chq} ({mt_chq:.3f} DT) — dossier #{dossier_id}")
+
+
+def cheques_stats(dossier_id: int) -> dict:
+    r = query("""
+        SELECT COUNT(*) AS nb, ROUND(SUM(montant),3) AS total,
+               MIN(date_cheque) AS premier, MAX(date_cheque) AS dernier,
+               GROUP_CONCAT(DISTINCT banque) AS banques,
+               SUM(CASE WHEN arp_recue=1 AND statut_cheque='impaye' THEN 1 ELSE 0 END) AS nb_arp
+        FROM cheques WHERE dossier_id=?
+    """, (dossier_id,))
+    return dict(r[0]) if r else {}
+
+
+def marquer_arp(
+    cheque_id: int,
+    arp_date: str,
+    arp_ref: str = "",
+    encaisser: bool = False,
+    agent: str = "",
+) -> None:
+    """
+    Enregistre une ARP (Attestation de Reconstitution de Provision) sur un chèque.
+    - Marque arp_recue=1, enregistre date et référence.
+    - Si encaisser=True : passe le chèque en statut 'regle' et enregistre
+      une action "ARP reçue + encaissement" sur le dossier.
+    - Si encaisser=False : enregistre uniquement l'action "ARP reçue" sans solder.
+    """
+    today = date.today().isoformat()
+    arp_d = _fmt_date(arp_date) or today
+
+    # Récupérer les infos du chèque
+    rows = query("SELECT * FROM cheques WHERE id=?", (cheque_id,))
+    if not rows:
+        raise ValueError(f"Chèque {cheque_id} introuvable")
+    chq = rows[0]
+    dossier_id = chq["dossier_id"]
+    montant    = float(chq["montant"])
+    paid       = float(chq.get("montant_rembourse") or 0.0)
+    disc       = float(chq.get("remise_principal") or 0.0)
+    reste_du   = max(0.0, round(montant - paid - disc, 3))
+    agent_nom  = agent or session.get_agent()
+
+    with DB() as conn:
+        if encaisser:
+            # ARP + encaissement immédiat (sans double-comptabiliser un éventuel paiement partiel)
+            new_paid = round(paid + reste_du, 3)
+            conn.execute("""
+                UPDATE cheques SET
+                    arp_recue=1, arp_date=?, arp_ref=?,
+                    statut_cheque='regle',
+                    montant_rembourse=?,
+                    date_remboursement=?,
+                    is_src=0
+                WHERE id=?
+            """, (arp_d, arp_ref, new_paid, today, cheque_id))
+
+            # Enregistrer un paiement formel uniquement pour le reste dû (avec agent_nom)
+            if reste_du > 0.0005:
+                import json
+                conn.execute("""
+                    INSERT INTO paiements
+                        (dossier_id, date_paiement, montant_verse,
+                         mode_paiement, ref_paiement, cheques_soldes, agent_nom, notes, solder_dossier)
+                    VALUES (?,?,?,?,?,?,?,?,?)
+                """, (
+                    dossier_id, today, reste_du,
+                    "ARP", arp_ref,
+                    json.dumps([cheque_id]),
+                    agent_nom,
+                    f"Encaissement après ARP  ({arp_ref})",
+                    0
+                ))
+
+                # Synchroniser l'échéancier éventuel
+                reliquat_ech = reste_du
+                echeances = conn.execute("""
+                    SELECT id, montant_du, montant_paye
+                    FROM echeances
+                    WHERE dossier_id = ? AND statut NOT IN ('regle', 'paye')
+                    ORDER BY date_echeance ASC, numero_verse ASC
+                """, (dossier_id,)).fetchall()
+                for ech in echeances:
+                    if reliquat_ech <= 0:
+                        break
+                    due = float(ech["montant_du"] or 0) - float(ech["montant_paye"] or 0)
+                    if due <= 0:
+                        continue
+                    paye_ech = min(reliquat_ech, due)
+                    new_tot_ech = round(float(ech["montant_paye"] or 0) + paye_ech, 3)
+                    new_st_ech = 'regle' if new_tot_ech >= (float(ech["montant_du"]) - 0.005) else 'partiel'
+                    conn.execute("""
+                        UPDATE echeances SET
+                            montant_paye=?, statut=?, date_paiement=?,
+                            mode_paiement='ARP', ref_paiement=?
+                        WHERE id=?
+                    """, (new_tot_ech, new_st_ech, today, arp_ref, ech["id"]))
+                    reliquat_ech = round(reliquat_ech - paye_ech, 3)
+
+            # Vérifier si tous les titres actifs du dossier sont réglés
+            remaining = conn.execute(
+                "SELECT COUNT(*) FROM cheques WHERE dossier_id=? AND statut_cheque NOT IN ('regle','irrecouvrables')",
+                (dossier_id,)
+            ).fetchone()[0]
+            if remaining == 0:
+                conn.execute(
+                    "UPDATE dossiers SET statut='regle', updated_at=strftime('%Y-%m-%dT%H:%M:%S','now') WHERE id=?",
+                    (dossier_id,)
+                )
+
+            action_notes = (f"ARP reçue le {arp_d} — encaissement immédiat. "
+                            f"Réf: {arp_ref}. Montant encaissé: {reste_du:.3f} DT.")
+            conn.execute("""
+                INSERT INTO actions (dossier_id, type_action, agent, resultat, montant, notes, date_action)
+                VALUES (?,?,?,?,?,?,?)
+            """, (dossier_id, "ARP reçue", agent_nom,
+                  "Encaissé après reconstitution provision",
+                  reste_du, action_notes, today))
+        else:
+            # ARP reçue, représentation en attente
+            conn.execute("""
+                UPDATE cheques SET arp_recue=1, arp_date=?, arp_ref=?
+                WHERE id=?
+            """, (arp_d, arp_ref, cheque_id))
+
+            action_notes = (f"ARP reçue le {arp_d} — représentation en attente. "
+                            f"Réf: {arp_ref}.")
+            conn.execute("""
+                INSERT INTO actions (dossier_id, type_action, agent, resultat, montant, notes, date_action)
+                VALUES (?,?,?,?,?,?,?)
+            """, (dossier_id, "ARP reçue", agent_nom,
+                  "Provision reconstituée — à représenter",
+                  0, action_notes, today))
+
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# PAIEMENTS
+# ═════════════════════════════════════════════════════════════════════════════
+
+def list_paiements(dossier_id: int) -> list[dict]:
+    """Liste tous les paiements enregistrés pour un dossier."""
+    return query("""
+        SELECT * FROM paiements WHERE dossier_id=? ORDER BY date_paiement DESC
+    """, (dossier_id,))
+
+
+def get_paiement(pay_id: int) -> dict | None:
+    """Récupère un paiement spécifique par son identifiant."""
+    r = query("SELECT * FROM paiements WHERE id=?", (pay_id,))
+    return r[0] if r else None
+
+
+
+def enregistrer_paiement(
+    dossier_id: int,
+    cheque_ids: list[int],           # chèques soldés par ce paiement
+    montant_verse: float,            # montant effectivement encaissé
+    remise_interets: float = 0.0,    # intérêts remis
+    remise_principal: float = 0.0,   # rabais sur capital
+    mode_paiement: str = "",
+    ref_paiement: str = "",
+    notes: str = "",
+    solder_dossier: bool = False,    # passer le dossier en statut 'regle'
+    agent_nom: str = "",
+    frais_src: float = 0.0,
+) -> int:
+    """
+    Enregistre un paiement et marque les chèques correspondants comme 'regle'.
+    Si solder_dossier=True, le dossier passe en statut 'regle'.
+    Retourne l'ID du paiement créé.
+    """
+    if not agent_nom:
+        agent_nom = session.get_agent()
+    import json
+    today = date.today().isoformat()
+
+    with DB() as conn:
+        # 1. Enregistrer le paiement
+        cur = conn.execute("""
+            INSERT INTO paiements
+                (dossier_id, date_paiement, montant_verse,
+                 remise_interets, remise_principal,
+                 mode_paiement, ref_paiement, cheques_soldes, agent_nom, notes, solder_dossier, frais_src)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+        """, (
+            dossier_id, today, montant_verse,
+            remise_interets, remise_principal,
+            mode_paiement, ref_paiement,
+            json.dumps(cheque_ids), agent_nom, notes,
+            1 if solder_dossier else 0,
+            frais_src
+        ))
+        pay_id = cur.lastrowid
+
+        # 2. Allouer la remise capital puis le versement sur le RESTE DÛ de chaque chèque
+        #    (plafonné au nominal pour ne jamais imputer les intérêts/frais sur le capital),
+        #    avec report d'arrondi sur le dernier chèque et conservation de l'historique SRC.
+        cheques_data = []
+        if cheque_ids:
+            placeholders = ",".join("?" * len(cheque_ids))
+            rows = conn.execute(
+                f"SELECT id, montant, COALESCE(montant_rembourse, 0) as paid, COALESCE(remise_principal, 0) as disc "
+                f"FROM cheques WHERE id IN ({placeholders}) ORDER BY date_cheque ASC, id ASC",
+                cheque_ids
+            ).fetchall()
+            cheques_data = [dict(r) for r in rows]
+
+        dues = [max(0.0, round(float(c["montant"]) - float(c["paid"]) - float(c["disc"]), 3)) for c in cheques_data]
+        total_due = round(sum(dues), 3)
+        target_disc = min(max(0.0, round(float(remise_principal), 3)), total_due)
+        target_verse = min(max(0.0, round(float(montant_verse), 3)), max(0.0, round(total_due - target_disc, 3)))
+
+        rem_disc_left = target_disc
+        rem_verse_left = target_verse
+        active_indices = [i for i, d in enumerate(dues) if d > 0]
+        last_active_idx = active_indices[-1] if active_indices else -1
+
+        for idx, chq in enumerate(cheques_data):
+            chq_id = chq["id"]
+            chq_montant = float(chq["montant"])
+            due = dues[idx]
+            if due <= 0:
+                rem_princ = 0.0
+                alloc_verse = 0.0
+            elif idx == last_active_idx:
+                rem_princ = min(due, round(rem_disc_left, 3))
+                alloc_verse = min(max(0.0, round(due - rem_princ, 3)), round(rem_verse_left, 3))
+            else:
+                prop = due / total_due if total_due > 0 else 0.0
+                rem_princ = min(due, round(target_disc * prop, 3))
+                alloc_verse = min(max(0.0, round(due - rem_princ, 3)), round(target_verse * prop, 3))
+            rem_disc_left = round(max(0.0, rem_disc_left - rem_princ), 3)
+            rem_verse_left = round(max(0.0, rem_verse_left - alloc_verse), 3)
+
+            # Nouveau montant total remboursé sur ce chèque
+            total_after = round(float(chq["paid"]) + float(chq["disc"]) + alloc_verse + rem_princ, 3)
+
+            new_statut = 'regle' if total_after >= (chq_montant - 0.005) else (
+                'partiellement' if total_after > 0.005 else 'impaye'
+            )
+
+            conn.execute("""
+                UPDATE cheques SET
+                    statut_cheque      = ?,
+                    montant_rembourse  = ROUND(COALESCE(montant_rembourse, 0) + ?, 3),
+                    remise_principal   = ROUND(COALESCE(remise_principal, 0) + ?, 3),
+                    date_remboursement = CASE WHEN ? > 0 OR ? > 0 THEN ? ELSE date_remboursement END,
+                    is_src = CASE WHEN ? = 'regle' THEN 0 ELSE is_src END
+                WHERE id = ?
+            """, (new_statut, alloc_verse, rem_princ, alloc_verse, rem_princ, today, new_statut, chq_id))
+
+
+        # 3. Synchroniser avec l'échéancier (si présent)
+        # On alloue le montant versé aux échéances en attente par ordre chronologique
+        reliquat_ech = montant_verse
+        if reliquat_ech > 0:
+            echeances = conn.execute("""
+                SELECT id, montant_du, montant_paye 
+                FROM echeances 
+                WHERE dossier_id = ? AND statut NOT IN ('regle', 'paye')
+                ORDER BY date_echeance ASC, numero_verse ASC
+            """, (dossier_id,)).fetchall()
+            
+            for ech in echeances:
+                if reliquat_ech <= 0: break
+                
+                due = ech["montant_du"] - (ech["montant_paye"] or 0)
+                if due <= 0: continue
+                
+                paye_sur_cette_ech = min(reliquat_ech, due)
+                new_total_paye = (ech["montant_paye"] or 0) + paye_sur_cette_ech
+                new_statut = 'regle' if new_total_paye >= (ech["montant_du"] - 0.005) else 'partiel'
+                
+                conn.execute("""
+                    UPDATE echeances SET
+                        montant_paye = ?,
+                        statut = ?,
+                        date_paiement = ?,
+                        mode_paiement = ?,
+                        ref_paiement = ?
+                    WHERE id = ?
+                """, (new_total_paye, new_statut, today, mode_paiement, ref_paiement, ech["id"]))
+                
+                reliquat_ech -= paye_sur_cette_ech
+
+        # 4. Enregistrer l'action
+        parts = []
+        if remise_interets > 0:
+            parts.append(f"Remise intérêts : {remise_interets:.3f} DT")
+        if remise_principal > 0:
+            parts.append(f"Rabais principal : {remise_principal:.3f} DT")
+        notes_action = f"Paiement {mode_paiement} {ref_paiement}. Versé : {montant_verse:.3f} DT."
+        if parts:
+            notes_action += " | " + " | ".join(parts)
+        if notes:
+            notes_action += f" | {notes}"
+
+        conn.execute("""
+            INSERT INTO actions (dossier_id, type_action, agent, resultat, montant, notes, date_action)
+            VALUES (?,?,?,?,?,?,?)
+        """, (
+            dossier_id, "Paiement reçu", agent_nom,
+            f"Réglé — {len(cheque_ids)} chèque(s)",
+            montant_verse, notes_action, today
+        ))
+
+        # 5. Solder le dossier uniquement lorsqu'aucun titre actif ne reste impayé
+        remaining = conn.execute(
+            "SELECT COUNT(*) FROM cheques WHERE dossier_id=? AND statut_cheque NOT IN ('regle','irrecouvrables')",
+            (dossier_id,)
+        ).fetchone()[0]
+        if remaining == 0:
+            conn.execute(
+                "UPDATE dossiers SET statut='regle', updated_at=strftime('%Y-%m-%dT%H:%M:%S','now') WHERE id=?",
+                (dossier_id,)
+            )
+
+    pid = pay_id if pay_id is not None else 0
+    log_audit(
+        "PAIEMENT_AJOUT",
+        "paiement",
+        pid,
+        f"Dossier #{dossier_id} · Versé {montant_verse:.3f} DT · Remise cap. {remise_principal:.3f} DT · Mode {mode_paiement} · {len(cheque_ids)} titre(s)",
+        agent_nom=agent_nom,
+    )
+    return pid
+
+
+def supprimer_paiement(pay_id: int, action_id: int | None = None):
+    """
+    Supprime un paiement et restaure l'état des chèques, échéancier et dossier associés.
+    """
+    r = query("SELECT * FROM paiements WHERE id=?", (pay_id,))
+    if not r:
+        raise ValueError("Paiement introuvable")
+    pay = r[0]
+
+    if pay.get("is_remis_caisse"):
+        raise ValueError("Impossible de supprimer un paiement déjà remis en caisse.")
+
+    dossier_id = pay["dossier_id"]
+    montant_verse = pay["montant_verse"] or 0.0
+    remise_principal = pay["remise_principal"] or 0.0
+    cheques_soldes = []
+    
+    import json
+    if pay.get("cheques_soldes"):
+        try:
+            cheques_soldes = json.loads(pay["cheques_soldes"])
+        except Exception as e:
+            log.warning(f"supprimer_paiement: JSON cheques_soldes invalide (paiement {pay_id}): {e}")
+
+    with DB() as conn:
+        # 1. Restaurer l'état des chèques proportionnellement au payé/remise (sans effacer l'historique SRC)
+        if cheques_soldes:
+            placeholders = ",".join("?" * len(cheques_soldes))
+            rows = conn.execute(
+                f"SELECT id, montant, COALESCE(montant_rembourse, 0) as paid, COALESCE(remise_principal, 0) as disc, "
+                f"COALESCE(date_remboursement, '') as date_remb "
+                f"FROM cheques WHERE id IN ({placeholders}) ORDER BY date_cheque DESC, id DESC",
+                cheques_soldes
+            ).fetchall()
+            cheques_data = [dict(row) for row in rows]
+            total_paid = round(sum(float(c["paid"]) for c in cheques_data), 3)
+            total_disc = round(sum(float(c["disc"]) for c in cheques_data), 3)
+            rev_verse_left = min(max(0.0, round(float(montant_verse), 3)), total_paid)
+            rev_disc_left = min(max(0.0, round(float(remise_principal), 3)), total_disc)
+            target_rev_verse = rev_verse_left
+            target_rev_disc = rev_disc_left
+            paid_indices = [i for i, c in enumerate(cheques_data) if float(c["paid"]) > 0]
+            disc_indices = [i for i, c in enumerate(cheques_data) if float(c["disc"]) > 0]
+            last_paid_idx = paid_indices[-1] if paid_indices else -1
+            last_disc_idx = disc_indices[-1] if disc_indices else -1
+
+            for idx, chq in enumerate(cheques_data):
+                chq_id = chq["id"]
+                chq_montant = float(chq["montant"])
+                paid = float(chq["paid"])
+                disc = float(chq["disc"])
+
+                if paid <= 0:
+                    sub_verse = 0.0
+                elif idx == last_paid_idx:
+                    sub_verse = min(paid, round(rev_verse_left, 3))
+                else:
+                    sub_verse = min(paid, round(target_rev_verse * (paid / total_paid), 3)) if total_paid > 0 else 0.0
+                rev_verse_left = round(max(0.0, rev_verse_left - sub_verse), 3)
+
+                if disc <= 0:
+                    sub_disc = 0.0
+                elif idx == last_disc_idx:
+                    sub_disc = min(disc, round(rev_disc_left, 3))
+                else:
+                    sub_disc = min(disc, round(target_rev_disc * (disc / total_disc), 3)) if total_disc > 0 else 0.0
+                rev_disc_left = round(max(0.0, rev_disc_left - sub_disc), 3)
+
+                new_rembourse = round(max(0.0, paid - sub_verse), 3)
+                new_remise = round(max(0.0, disc - sub_disc), 3)
+                total_after = round(new_rembourse + new_remise, 3)
+
+                new_statut = 'regle'
+                if total_after < (chq_montant - 0.005):
+                    new_statut = 'partiellement'
+                if total_after < 0.005:
+                    new_statut = 'impaye'
+                    date_remb = ''
+                else:
+                    date_remb = chq["date_remb"] or pay["date_paiement"]
+
+                conn.execute("""
+                    UPDATE cheques SET
+                        statut_cheque      = ?,
+                        montant_rembourse  = ?,
+                        remise_principal   = ?,
+                        date_remboursement = ?
+                    WHERE id = ?
+                """, (new_statut, new_rembourse, new_remise, date_remb, chq_id))
+
+        # 2. Restaurer l'état de l'échéancier
+        reliquat_ech = montant_verse
+        if reliquat_ech > 0:
+            echeances = conn.execute("""
+                SELECT id, montant_du, montant_paye 
+                FROM echeances 
+                WHERE dossier_id = ? AND montant_paye > 0
+                ORDER BY date_echeance DESC, numero_verse DESC
+            """, (dossier_id,)).fetchall()
+
+            for ech in echeances:
+                if reliquat_ech <= 0: break
+
+                paid = ech["montant_paye"] or 0.0
+                if paid <= 0: continue
+
+                remove_from_cette_ech = min(reliquat_ech, paid)
+                new_total_paye = paid - remove_from_cette_ech
+                new_statut = 'attente'
+                if new_total_paye >= (ech["montant_du"] - 0.005):
+                    new_statut = 'regle'
+                elif new_total_paye >= 0.005:
+                    new_statut = 'partiel'
+
+                if new_total_paye < 0.005:
+                    conn.execute("""
+                        UPDATE echeances SET
+                            montant_paye = 0.0,
+                            statut = 'attente',
+                            date_paiement = '',
+                            mode_paiement = '',
+                            ref_paiement = ''
+                        WHERE id = ?
+                    """, (ech["id"],))
+                else:
+                    conn.execute("""
+                        UPDATE echeances SET
+                            montant_paye = ?,
+                            statut = ?
+                        WHERE id = ?
+                    """, (new_total_paye, new_statut, ech["id"]))
+
+                reliquat_ech -= remove_from_cette_ech
+
+        # 3. Supprimer l'action associée (une seule action max si action_id non fourni)
+        if action_id:
+            conn.execute("DELETE FROM actions WHERE id=?", (action_id,))
+        else:
+            conn.execute("""
+                DELETE FROM actions
+                WHERE id IN (
+                    SELECT id FROM actions
+                    WHERE dossier_id=? AND type_action='Paiement reçu' AND abs(montant - ?) < 0.005
+                      AND substr(date_action, 1, 10) = ?
+                    ORDER BY id DESC LIMIT 1
+                )
+            """, (dossier_id, montant_verse, pay["date_paiement"]))
+
+        # 4. Supprimer le paiement lui-même
+        conn.execute("DELETE FROM paiements WHERE id=?", (pay_id,))
+
+        # 5. Mettre à jour le statut du dossier si nécessaire
+        remaining = conn.execute(
+            "SELECT COUNT(*) FROM cheques WHERE dossier_id=? AND statut_cheque NOT IN ('regle','irrecouvrables')",
+            (dossier_id,)
+        ).fetchone()[0]
+
+        if remaining > 0:
+            dossier_statut = conn.execute("SELECT statut FROM dossiers WHERE id=?", (dossier_id,)).fetchone()
+            if dossier_statut and dossier_statut[0] == 'regle':
+                conn.execute(
+                    "UPDATE dossiers SET statut='impaye', updated_at=strftime('%Y-%m-%dT%H:%M:%S','now') WHERE id=?",
+                    (dossier_id,)
+                )
+    log_audit(
+        "PAIEMENT_SUPPR",
+        "paiement",
+        pay_id,
+        f"Suppression paiement #{pay_id} · Dossier #{dossier_id} · Versé {montant_verse:.3f} DT · Remise {remise_principal:.3f} DT",
+    )
+
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# ACTIONS
+# ═════════════════════════════════════════════════════════════════════════════
+
+def add_action(dossier_id: int, type_action: str, agent: str = "",
+               resultat: str = "", montant=None, notes: str = "",
+               date_action=None) -> int:
+    if not agent:
+        agent = session.get_agent()
+    dt = _fmt_date(date_action) if date_action else datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    return execute("""
+        INSERT INTO actions (dossier_id, type_action, agent, resultat,
+                             montant, notes, date_action)
+        VALUES (?,?,?,?,?,?,?)
+    """, (dossier_id, type_action, agent, resultat,
+          montant or 0, notes, dt))
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# ÉCHÉANCES
+# ═════════════════════════════════════════════════════════════════════════════
+
+def list_echeances(dossier_id: int) -> list[dict]:
+    return query("SELECT * FROM echeances WHERE dossier_id=? ORDER BY numero_verse",
+                 (dossier_id,))
+
+
+def echeances_en_retard() -> list[dict]:
+    return query("""
+        SELECT e.*, d.numero_dossier, de.raison_sociale, de.telephone
+        FROM echeances e
+        JOIN dossiers  d  ON e.dossier_id=d.id
+        JOIN debiteurs de ON d.debiteur_id=de.id
+        WHERE e.statut='attente' AND e.date_echeance < date('now')
+        ORDER BY e.date_echeance
+    """)
+
+
+def create_echeancier(dossier_id: int, versements: list[dict]):
+    execute("DELETE FROM echeances WHERE dossier_id=?", (dossier_id,))
+    executemany(
+        "INSERT INTO echeances (dossier_id,numero_verse,montant_du,date_echeance) VALUES(?,?,?,?)",
+        [(dossier_id, v["numero"], v["montant"], _fmt_date(v["date"])) for v in versements]
+    )
+
+
+def payer_echeance(echeance_id: int, montant_paye: float, mode: str, ref: str):
+    execute("""
+        UPDATE echeances SET statut='regle', date_paiement=date('now'),
+               montant_paye=?, mode_paiement=?, ref_paiement=?
+        WHERE id=?
+    """, (montant_paye, mode, ref, echeance_id))
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# BOÎTES D'ARCHIVE
+# ═════════════════════════════════════════════════════════════════════════════
+
+def list_boites() -> list[dict]:
+    return query("""
+        SELECT ba.*, COUNT(DISTINCT d.id) AS nb_dossiers
+        FROM boites_archive ba
+        LEFT JOIN dossiers d ON d.boite_id=ba.id
+        GROUP BY ba.id ORDER BY ba.code
+    """)
+
+
+def create_boite(code: str, label: str, periode: str = "",
+                 capacite: int = 200, emplacement: str = "",
+                 couleur: str = "#1D9E75") -> int:
+    return execute("""
+        INSERT OR IGNORE INTO boites_archive(code,label,periode,capacite,emplacement,couleur)
+        VALUES(?,?,?,?,?,?)
+    """, (code, label, periode, capacite, emplacement, couleur))
+
+
+def get_boite_by_code(code: str) -> dict | None:
+    r = query("SELECT * FROM boites_archive WHERE code=?", (code,))
+    return r[0] if r else None
+
+
+def assigner_boite(dossier_id: int, boite_id: int,
+                   chemise: str = "", emplacement: str = ""):
+    # Récupérer l'ancien numéro de dossier
+    r = query("SELECT numero_dossier, prefix FROM dossiers WHERE id=?", (dossier_id,))
+    if r:
+        old_num = r[0]["numero_dossier"]
+        old_pfx = r[0]["prefix"]
+        
+        # Si une chemise est spécifiée et qu'elle est différente du numéro de dossier actuel
+        if chemise and chemise.strip() and chemise.strip() != old_num:
+            new_num = chemise.strip()
+            # Déterminer le nouveau préfixe (ex: BOITE1 si chemise est BOITE1-007)
+            new_pfx = new_num.split("-")[0] if "-" in new_num else old_pfx
+            
+            # Mettre à jour le numéro de dossier, le préfixe, et les infos de boîte
+            execute("""
+                UPDATE dossiers 
+                SET boite_id=?, chemise=?, emplacement_physique=?, numero_dossier=?, prefix=?
+                WHERE id=?
+            """, (boite_id, chemise, emplacement, new_num, new_pfx, dossier_id))
+            
+            # Enregistrer l'ancien numéro dans l'historique
+            execute("""
+                INSERT INTO historique_numeros (dossier_id, numero, type_numero, date_affectation, source, notes)
+                VALUES (?, ?, 'ancien', date('now'), 'Classement', 'Ancien numéro avant classement')
+            """, (dossier_id, old_num))
+            
+            # Enregistrer le nouveau numéro dans l'historique
+            execute("""
+                INSERT INTO historique_numeros (dossier_id, numero, type_numero, date_affectation, source, notes)
+                VALUES (?, ?, 'interne', date('now'), 'Classement', 'Nouveau numéro attribué lors du classement')
+            """, (dossier_id, new_num))
+            
+            # Reconstruire l'index FTS
+            from core.database import fts_rebuild
+            fts_rebuild()
+        else:
+            # Sinon, simple mise à jour sans changement de numéro
+            execute("UPDATE dossiers SET boite_id=?,chemise=?,emplacement_physique=? WHERE id=?",
+                    (boite_id, chemise, emplacement, dossier_id))
+    else:
+        execute("UPDATE dossiers SET boite_id=?,chemise=?,emplacement_physique=? WHERE id=?",
+                (boite_id, chemise, emplacement, dossier_id))
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# PARAMÈTRES
+# ═════════════════════════════════════════════════════════════════════════════
+
+def get_param(cle: str, default=None):
+    r = query("SELECT valeur FROM parametres WHERE cle=?", (cle,))
+    return r[0]["valeur"] if r else default
+
+
+def set_param(cle: str, valeur: str):
+    execute("INSERT OR REPLACE INTO parametres(cle,valeur) VALUES(?,?)", (cle, valeur))
+
+
+def get_all_params() -> dict:
+    return {r["cle"]: r["valeur"] for r in query("SELECT cle,valeur FROM parametres")}
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# TABLEAU DE BORD
+# ═════════════════════════════════════════════════════════════════════════════
+
+def dashboard_stats() -> dict:
+    r = query("SELECT * FROM v_stats")
+    if not r: return {}
+    row = dict(r[0])
+    return {
+        "total":           row.get("total_dossiers", 0),
+        "total_cheques":   row.get("total_cheques", 0),
+        "nb_encours":      row.get("nb_encours", 0),
+        "impaye":          row.get("nb_impaye", 0),
+        "relance":         row.get("nb_relance", 0),
+        "recouvrement":    row.get("nb_recouvrement", 0),
+        "judiciaire":      row.get("nb_judiciaire", 0),
+        "amiable":         row.get("nb_amiable", 0),
+        "regle":           row.get("nb_regle", 0),
+        "irrecouvrable":   row.get("nb_irrecouvrable", 0),
+        "encours":         row.get("encours", 0),
+        "nb_dossiers_encours": row.get("nb_dossiers_encours", 0),
+        "interets_courus": row.get("interets_courus", 0),
+        "total_creance":   row.get("total_creance", 0),
+        "en_recouvrement": row.get("en_recouvrement", 0),
+        "nb_recouvrement_cheques": row.get("nb_recouvrement_cheques", 0),
+        "encours_interne": row.get("encours_interne", 0),
+        "nb_encours_interne": row.get("nb_encours_interne", 0),
+        "regle_montant":   row.get("regle_montant", 0),
+        "irr_montant":     row.get("irr_montant", 0),
+        "total_a_remettre": row.get("total_a_remettre", 0) or 0,
+        "taux_recouvrement": round((row.get("regle_montant", 0) / (row.get("regle_montant", 0) + row.get("encours", 0)) * 100), 1) if (row.get("regle_montant", 0) + row.get("encours", 0)) > 0 else 0.0,
+    }
+
+
+def relances_urgentes() -> list[dict]:
+    return query("""
+        SELECT id, numero_dossier, priorite_score, next_action_date,
+               raison_sociale, telephone, statut,
+               nb_cheques, montant_total, anciennete_jours
+        FROM v_dossiers
+        WHERE statut NOT IN ('regle','irrecouvrables')
+          AND priorite_score >= 40
+        ORDER BY priorite_score DESC
+        LIMIT 20
+    """)
+
+
+def list_recent_especes(limit: int = 10) -> list[dict]:
+    return query("""
+        SELECT p.*, d.numero_dossier, de.raison_sociale
+        FROM paiements p
+        JOIN dossiers d ON p.dossier_id = d.id
+        JOIN debiteurs de ON d.debiteur_id = de.id
+        WHERE p.mode_paiement LIKE '%Espèce%'
+        ORDER BY p.date_paiement DESC, p.id DESC
+        LIMIT ?
+    """, (limit,))
+
+
+def echeances_semaine() -> list[dict]:
+    return query("""
+        SELECT e.*, d.numero_dossier, de.raison_sociale
+        FROM echeances e
+        JOIN dossiers  d  ON e.dossier_id=d.id
+        JOIN debiteurs de ON d.debiteur_id=de.id
+        WHERE e.statut='attente'
+          AND e.date_echeance <= date('now','+7 days')
+        ORDER BY e.date_echeance
+    """)
+
+
+def dashboard_alerts() -> dict:
+    """Alertes proactives pour le tableau de bord :
+    - traites à échéance <= 7 jours (ou échues) non réglées
+    - chèques > 5 000 DT proches de la prescription pénale (< 30 jours avant 3 ans)
+    - titres avec ARP reçue non encore réglés
+    """
+    r_tr = query("""
+        SELECT COUNT(*) AS n FROM cheques
+        WHERE COALESCE(type_effet, 'cheque') = 'traite'
+          AND statut_cheque NOT IN ('regle', 'irrecouvrables')
+          AND COALESCE(date_echeance, '') != ''
+          AND date_echeance <= date('now', '+7 days')
+    """)
+    r_presc = query("""
+        SELECT COUNT(*) AS n FROM cheques
+        WHERE COALESCE(type_effet, 'cheque') = 'cheque'
+          AND statut_cheque NOT IN ('regle', 'irrecouvrables')
+          AND montant > 5000
+          AND COALESCE(NULLIF(date_presentation, ''), date_cheque, '') != ''
+          AND (julianday('now') - julianday(COALESCE(NULLIF(date_presentation, ''), date_cheque))) BETWEEN 1065 AND 1095
+    """)
+    r_arp = query("""
+        SELECT COUNT(*) AS n FROM cheques
+        WHERE COALESCE(arp_recue, 0) = 1
+          AND statut_cheque NOT IN ('regle', 'irrecouvrables')
+    """)
+    return {
+        "traites_echeance_7j": int(r_tr[0]["n"]) if r_tr else 0,
+        "cheques_prescription_30j": int(r_presc[0]["n"]) if r_presc else 0,
+        "arp_non_regles": int(r_arp[0]["n"]) if r_arp else 0,
+    }
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# SCORING
+# ═════════════════════════════════════════════════════════════════════════════
+
+def recalculate_all_scores(weights: dict):
+    rows = query("SELECT * FROM v_appels")
+    from core.scoring import score_from_row
+    with DB() as conn:
+        for r in rows:
+            sc = score_from_row(r, weights)
+            conn.execute("UPDATE dossiers SET priorite_score=? WHERE id=?",
+                         (sc.total, r["id"]))
+
+
+def liste_appels_prioritaires(limit: int = 300) -> list[dict]:
+    return query("SELECT * FROM v_appels ORDER BY priorite_score DESC LIMIT ?", (limit,))
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# HISTORIQUE DES NUMÉROS
+# ═════════════════════════════════════════════════════════════════════════════
+
+def add_numero_historique(dossier_id: int, numero: str,
+                          type_numero: str = "interne",
+                          source: str = "", notes: str = ""):
+    """Enregistre un nouveau numéro dans l'historique du dossier."""
+    execute("""
+        INSERT INTO historique_numeros
+            (dossier_id, numero, type_numero, source, notes)
+        VALUES (?,?,?,?,?)
+    """, (dossier_id, numero, type_numero, source, notes))
+
+
+def list_historique_numeros(dossier_id: int) -> list[dict]:
+    """Retourne tous les numéros successifs d'un dossier."""
+    return query("""
+        SELECT * FROM historique_numeros
+        WHERE dossier_id=? ORDER BY created_at ASC
+    """, (dossier_id,))
+
+
+def changer_numero_dossier(dossier_id: int, nouveau_numero: str,
+                           type_numero: str, source: str = "",
+                           notes: str = "") -> str:
+    """
+    Change le numéro courant d'un dossier :
+    1. Sauvegarde l'ancien numéro dans l'historique (type='ancien')
+    2. Sauvegarde le nouveau numéro dans l'historique
+    3. Met à jour dossiers.numero_dossier
+    Retourne le nouveau numéro.
+    """
+    # Récupérer l'ancien numéro
+    r = query("SELECT numero_dossier FROM dossiers WHERE id=?", (dossier_id,))
+    if not r:
+        raise ValueError(f"Dossier {dossier_id} introuvable")
+    ancien = r[0]["numero_dossier"]
+
+    # Archiver l'ancien
+    add_numero_historique(dossier_id, ancien, "ancien",
+                          source, f"Remplacé par {nouveau_numero}")
+    # Enregistrer le nouveau
+    add_numero_historique(dossier_id, nouveau_numero, type_numero,
+                          source, notes)
+    # Mettre à jour la table principale
+    execute("UPDATE dossiers SET numero_dossier=? WHERE id=?",
+            (nouveau_numero, dossier_id))
+    return nouveau_numero
+
+
+def passage_src(dossier_id: int, src_nom: str, src_ref: str,
+                commission_pct: float, ref_bordereau: str,
+                agent: str = "") -> str:
+    """
+    Passage d'un dossier à la société de recouvrement :
+    - Nouveau N° SRC conservé dans historique
+    - Statut → recouvrement
+    - Action enregistrée
+    """
+    # Enregistrer le N° SRC dans l'historique
+    add_numero_historique(dossier_id, src_ref, "src",
+                          ref_bordereau,
+                          f"Affecté par {src_nom}")
+    # Mettre à jour le dossier
+    update_dossier(dossier_id, {
+        "statut":            "recouvrement",
+        "src_nom":           src_nom,
+        "src_ref":           src_ref,
+        "src_commission_pct":commission_pct,
+        "src_date_mandat":   _fmt_date(None) or "",
+        "ref_bordereau":     ref_bordereau,
+    })
+    # Historiser l'action
+    add_action(dossier_id, "Passage SRC", agent=agent,
+               resultat="Transmis", notes=f"N° SRC: {src_ref} | Bordereau: {ref_bordereau}")
+    return src_ref
+
+
+def retour_irrecouvrable(dossier_id: int, motif: str,
+                         ref_retour: str, agent: str = "") -> str:
+    """
+    Retour irrécouvrable depuis la SRC :
+    - Nouveau N° IRR dans l'historique
+    - Statut → irrecouvrables
+    """
+    # Générer un N° IRR interne
+    r = query("SELECT numero_dossier FROM dossiers WHERE id=?", (dossier_id,))
+    base = r[0]["numero_dossier"] if r else f"DOS-{dossier_id}"
+    num_irr = f"{base}-IRR"
+
+    add_numero_historique(dossier_id, num_irr, "irrecouvrables",
+                          ref_retour, motif)
+    update_dossier(dossier_id, {
+        "statut":   "irrecouvrables",
+        "irr_motif":motif,
+        "irr_date": _fmt_date(None) or "",
+    })
+    add_action(dossier_id, "Retour irrécouvrabilité", agent=agent,
+               notes=f"Motif: {motif} | Réf: {ref_retour}")
+    return num_irr
+
+
+# ── Gestion des Agents ───────────────────────────────────────────────────
+
+def list_agents(actifs_uniquement: bool = False) -> list[dict]:
+    sql = "SELECT * FROM agents"
+    if actifs_uniquement:
+        sql += " WHERE actif=1"
+    sql += " ORDER BY nom"
+    return query(sql)
+
+_PWD_PREFIX = "pbkdf2_sha256$"
+_PWD_ITER = 200_000
+
+
+def hash_password(plain: str) -> str:
+    """Hache un mot de passe avec PBKDF2-HMAC-SHA256 et sel aléatoire."""
+    if not plain:
+        return ""
+    if plain.startswith(_PWD_PREFIX):
+        return plain
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", plain.encode("utf-8"), salt.encode("ascii"), _PWD_ITER)
+    return f"{_PWD_PREFIX}{_PWD_ITER}${salt}${dk.hex()}"
+
+
+def verify_password(plain: str, stored: str) -> bool:
+    """Vérifie un mot de passe contre un hash PBKDF2 ou un ancien mot de passe en clair."""
+    stored = stored or ""
+    plain = plain or ""
+    if not stored:
+        return plain == ""
+    if stored.startswith(_PWD_PREFIX):
+        parts = stored.split("$")
+        if len(parts) != 4:
+            return False
+        try:
+            iters = int(parts[1])
+            salt = parts[2]
+            expected = parts[3]
+        except ValueError:
+            return False
+        dk = hashlib.pbkdf2_hmac("sha256", plain.encode("utf-8"), salt.encode("ascii"), iters)
+        return hmac.compare_digest(dk.hex(), expected)
+    return hmac.compare_digest(plain, stored)
+
+
+def verify_agent(nom: str, password: str) -> dict | None:
+    """Vérifie les identifiants (hash PBKDF2 ou migration transparente depuis clair) et retourne l'agent si ok."""
+    r = query("SELECT * FROM agents WHERE nom=? AND actif=1", (nom,))
+    if not r:
+        return None
+    agent = r[0]
+    stored = agent.get("password") or ""
+    if not verify_password(password, stored):
+        return None
+    # Migration transparente d'un ancien mot de passe en clair vers PBKDF2
+    if stored and not stored.startswith(_PWD_PREFIX):
+        try:
+            execute("UPDATE agents SET password=? WHERE id=?", (hash_password(password), agent["id"]))
+        except Exception as e:
+            log.warning(f"Migration PBKDF2 échouée pour agent {agent['id']}: {e}")
+    return agent
+
+
+def create_agent(nom: str, password: str = "", role: str = "agent") -> int:
+    pwd = hash_password(password) if password else ""
+    return execute("INSERT INTO agents (nom, password, role) VALUES (?, ?, ?)", (nom, pwd, role))
+
+
+def update_agent(agent_id: int, data: dict):
+    allowed = {"nom", "password", "role", "actif"}
+    cols = {k: v for k, v in data.items() if k in allowed}
+    if "password" in cols and cols["password"]:
+        cols["password"] = hash_password(str(cols["password"]))
+    if not cols: return
+    sets = ", ".join(f"{k}=?" for k in cols)
+    execute(f"UPDATE agents SET {sets} WHERE id=?", list(cols.values()) + [agent_id])
+
+def delete_agent(agent_id: int):
+    execute("DELETE FROM agents WHERE id=?", (agent_id,))
+
+def toggle_agent_status(agent_id: int, status: int):
+    execute("UPDATE agents SET actif=? WHERE id=?", (status, agent_id))
+
+
+# ── SRC (Sociétés de Recouvrement) ──────────────────────────────────────
+
+def list_cheques_src(src_nom: str | None = None) -> list[dict]:
+    """Liste les chèques actuellement en portefeuille chez une SRC."""
+    sql = """
+        SELECT c.*, d.numero_dossier, de.raison_sociale
+        FROM cheques c
+        JOIN dossiers d ON c.dossier_id = d.id
+        JOIN debiteurs de ON d.debiteur_id = de.id
+        WHERE (c.is_src = 1 OR c.statut_cheque = 'irrecouvrables') 
+          AND c.statut_cheque != 'regle'
+          AND c.src_nom != '' AND c.src_nom IS NOT NULL
+    """
+    params = []
+    if src_nom:
+        sql += " AND c.src_nom = ?"
+        params.append(src_nom)
+    sql += " ORDER BY c.date_envoi_src DESC"
+    return query(sql, tuple(params))
+
+def get_src_stats(src_nom: str | None = None) -> dict:
+    """Renvoie les statistiques du portefeuille SRC (Confie, Recouvre, Retourne, Solde)."""
+    where_c = "WHERE src_nom != '' AND src_nom IS NOT NULL AND date_envoi_src IS NOT NULL"
+    params_c = []
+    if src_nom:
+        where_c += " AND src_nom = ?"
+        params_c.append(src_nom)
+        
+    where_p = "WHERE agent_nom = 'SRC'"
+    params_p = []
+    if src_nom:
+        where_p += " AND notes LIKE ?"
+        params_p.append(f"%{src_nom}%")
+        
+    with DB() as conn:
+        r_confie = conn.execute(f"SELECT SUM(montant) FROM cheques {where_c}", tuple(params_c)).fetchone()
+        total_confie = r_confie[0] or 0.0
+        
+        r_retour = conn.execute(f"SELECT SUM(montant) FROM cheques {where_c} AND is_src = 0 AND statut_cheque != 'regle'", tuple(params_c)).fetchone()
+        total_retour = r_retour[0] or 0.0
+        
+        r_pay = conn.execute(f"SELECT SUM(montant_verse), SUM(frais_src) FROM paiements {where_p}", tuple(params_p)).fetchone()
+        total_net = r_pay[0] or 0.0
+        total_frais = r_pay[1] or 0.0
+        
+        r_encours = conn.execute(f"SELECT SUM(montant) FROM cheques {where_c} AND is_src = 1 AND statut_cheque != 'regle'", tuple(params_c)).fetchone()
+        solde_encours = r_encours[0] or 0.0
+        
+    return {
+        "confie": total_confie,
+        "retourne": total_retour,
+        "net": total_net,
+        "frais": total_frais,
+        "encours": solde_encours
+    }
+
+def marquer_envoi_src(cheque_ids: list[int], src_nom: str, date_envoi: str | None = None):
+    if not date_envoi:
+        date_envoi = date.today().isoformat()
+    placeholders = ",".join("?" * len(cheque_ids))
+    
+    with DB() as conn:
+        # 1. Marquer les chèques
+        conn.execute(f"""
+            UPDATE cheques 
+            SET is_src = 1, src_nom = ?, date_envoi_src = ?,
+                emplacement_physique = 'SRC', date_emplacement = ?
+            WHERE id IN ({placeholders})
+        """, (src_nom, date_envoi, date_envoi, *cheque_ids))
+        
+        # 2. Déplacer TOUS les dossiers concernés vers BOX-GLOB
+        d_rows = conn.execute(f"SELECT DISTINCT dossier_id FROM cheques WHERE id IN ({placeholders})", tuple(cheque_ids)).fetchall()
+        if d_rows:
+            conn.execute("INSERT OR IGNORE INTO boites_archive (code, label) VALUES ('BOX-GLOB', 'Envoi SRC Global')")
+            for r in d_rows:
+                conn.execute("""
+                    UPDATE dossiers
+                    SET boite_id = (SELECT id FROM boites_archive WHERE code='BOX-GLOB'),
+                        statut = 'recouvrement',
+                        updated_at = strftime('%Y-%m-%dT%H:%M:%S','now')
+                    WHERE id = ?
+                """, (r[0],))
+
+def marquer_retour_src(cheque_ids: list[int], irrecouvrable: bool = False):
+    if not cheque_ids:
+        return
+    placeholders = ",".join("?" * len(cheque_ids))
+    d_now = date.today().isoformat()
+    
+    with DB() as conn:
+        # 1. Marquer les chèques (ne pas effacer src_nom et date_envoi_src pour l'historique/stats)
+        statut = 'irrecouvrables' if irrecouvrable else 'impaye'
+        conn.execute(f"""
+            UPDATE cheques 
+            SET is_src = 0, statut_cheque = ?,
+                emplacement_physique = 'Bureau', date_emplacement = ?
+            WHERE id IN ({placeholders})
+        """, (statut, d_now, *cheque_ids))
+        
+        # 2. Si irrécouvrable -> ne basculer le dossier en BOX-IRR que s'il ne reste aucun titre actif
+        if irrecouvrable:
+            d_rows = conn.execute(f"SELECT DISTINCT dossier_id FROM cheques WHERE id IN ({placeholders})", tuple(cheque_ids)).fetchall()
+            if d_rows:
+                conn.execute("INSERT OR IGNORE INTO boites_archive (code, label) VALUES ('BOX-IRR', 'Irrécouvrables SRC')")
+                for r in d_rows:
+                    did = r[0]
+                    actifs = conn.execute(
+                        "SELECT COUNT(*) FROM cheques WHERE dossier_id=? AND statut_cheque NOT IN ('regle','irrecouvrables')",
+                        (did,)
+                    ).fetchone()[0]
+                    if actifs == 0:
+                        conn.execute(
+                            "UPDATE dossiers SET boite_id = (SELECT id FROM boites_archive WHERE code='BOX-IRR'), statut='irrecouvrables', updated_at=strftime('%Y-%m-%dT%H:%M:%S','now') WHERE id = ?",
+                            (did,)
+                        )
+
+def changer_emplacement_physique(cheque_id: int, emplacement: str):
+    """Met à jour la position physique du titre (Bureau, Magasin, Chauffeur, etc.)."""
+    execute("""
+        UPDATE cheques 
+        SET emplacement_physique = ?, date_emplacement = ?
+        WHERE id = ?
+    """, (emplacement, date.today().isoformat(), cheque_id))
+
+
+# ── Gestion de la Caisse / Remises ──────────────────────────────────────
+
+def list_paiements_non_remis(agent_nom: str | None = None) -> list[dict]:
+    """Liste les paiements en espèces ou chèques non encore remis (caisse ou banque)."""
+    sql = """
+        SELECT p.*, d.numero_dossier, de.raison_sociale
+        FROM paiements p
+        JOIN dossiers d ON p.dossier_id = d.id
+        JOIN debiteurs de ON d.debiteur_id = de.id
+        WHERE (p.mode_paiement LIKE '%Espèce%' OR p.mode_paiement LIKE '%Chèque%')
+          AND p.is_remis_caisse = 0
+    """
+    params = []
+    if agent_nom:
+        sql += " AND p.agent_nom = ?"
+        params.append(agent_nom)
+    sql += " ORDER BY p.date_paiement DESC"
+    return query(sql, tuple(params))
+
+def valider_remise_caisse(agent_nom: str, paiements_ids: list[int], notes: str = "") -> int:
+    """Enregistre une remise en caisse globale pour un agent (uniquement les paiements non encore remis)."""
+    if not paiements_ids: return 0
+
+    placeholders = ",".join("?" * len(paiements_ids))
+    today = date.today().isoformat()
+
+    with DB() as conn:
+        elig = conn.execute(
+            f"SELECT id, montant_verse FROM paiements WHERE id IN ({placeholders}) AND COALESCE(is_remis_caisse, 0) = 0",
+            tuple(paiements_ids),
+        ).fetchall()
+        if not elig:
+            return 0
+        elig_ids = [r[0] for r in elig]
+        total = round(sum(float(r[1] or 0) for r in elig), 3)
+        ph2 = ",".join("?" * len(elig_ids))
+
+        # 1. Créer la remise
+        cur = conn.execute("""
+            INSERT INTO remises_caisse (agent_nom, date_remise, montant_total, nb_paiements, paiements_ids, notes)
+            VALUES (?,?,?,?,?,?)
+        """, (agent_nom, today, total, len(elig_ids), json.dumps(elig_ids), notes))
+        remise_id = cur.lastrowid
+
+        # 2. Marquer uniquement les paiements éligibles comme remis
+        conn.execute(f"""
+            UPDATE paiements
+            SET is_remis_caisse = 1, date_remise_caisse = ?
+            WHERE id IN ({ph2}) AND COALESCE(is_remis_caisse, 0) = 0
+        """, (today, *elig_ids))
+
+    rid = remise_id if remise_id is not None else 0
+    if rid:
+        log_audit(
+            "REMISE_CAISSE",
+            "remise_caisse",
+            rid,
+            f"Agent {agent_nom} · {len(elig_ids)} paiement(s) · Total {total:.3f} DT",
+            agent_nom=agent_nom,
+        )
+    return rid
+
+def list_remises_caisse() -> list[dict]:
+    return query("SELECT * FROM remises_caisse ORDER BY date_remise DESC, id DESC")
+
+def list_emplacements(actifs_uniquement: bool = False) -> list[dict]:
+    """Liste les emplacements physiques paramétrés."""
+    where = "WHERE actif=1" if actifs_uniquement else ""
+    return query(f"SELECT * FROM emplacements {where} ORDER BY id ASC")
+
+def add_emplacement(nom: str) -> int:
+    """Ajoute un nouvel emplacement physique."""
+    return execute("INSERT INTO emplacements (nom) VALUES (?)", (nom,))
+
+def delete_emplacement(eid: int):
+    """Supprime un emplacement."""
+    execute("DELETE FROM emplacements WHERE id=?", (eid,))
+
+def update_emplacement(eid: int, nom: str):
+    """Modifie le nom d'un emplacement existant."""
+    execute("UPDATE emplacements SET nom=? WHERE id=?", (nom, eid))
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# SOCIÉTÉS ÉMETTRICES (chèques / attestations) & CERTIFICAT DE PAIEMENT
+# ═════════════════════════════════════════════════════════════════════════════
+
+def list_societes(actifs_uniquement: bool = False) -> list[dict]:
+    """Liste les sociétés émettrices configurées pour les dossiers / attestations."""
+    where = "WHERE actif=1" if actifs_uniquement else ""
+    return query(f"SELECT * FROM societes {where} ORDER BY est_defaut DESC, nom ASC")
+
+
+def get_societe(societe_id: int) -> dict | None:
+    r = query("SELECT * FROM societes WHERE id=?", (societe_id,))
+    return r[0] if r else None
+
+
+def get_default_societe() -> dict | None:
+    r = query("SELECT * FROM societes WHERE actif=1 ORDER BY est_defaut DESC, id ASC LIMIT 1")
+    return r[0] if r else None
+
+
+def create_societe(data: dict) -> int:
+    nom = (data.get("nom") or data.get("entete_fr_titre") or "").strip()
+    if not nom:
+        raise ValueError("Le nom de la société est obligatoire.")
+    est_defaut = 1 if data.get("est_defaut") else 0
+    with DB() as conn:
+        if est_defaut:
+            conn.execute("UPDATE societes SET est_defaut=0")
+        cur = conn.execute("""
+            INSERT INTO societes (
+                type_personne, nom, matricule_fiscal,
+                entete_fr_titre, entete_fr_sous_titre, entete_fr_details, ville_fr, pied_fr,
+                entete_ar_titre, entete_ar_sous_titre, entete_ar_details, ville_ar, pied_ar,
+                gerant_fr, gerant_ar, gerant_cin, gerant_cin_date,
+                logo_path, est_defaut, actif
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)
+        """, (
+            (data.get("type_personne") or "morale").strip().lower(),
+            nom,
+            data.get("matricule_fiscal", ""),
+            data.get("entete_fr_titre", nom),
+            data.get("entete_fr_sous_titre", ""),
+            data.get("entete_fr_details", ""),
+            data.get("ville_fr", "Tunis") or "Tunis",
+            data.get("pied_fr", ""),
+            data.get("entete_ar_titre", nom),
+            data.get("entete_ar_sous_titre", ""),
+            data.get("entete_ar_details", ""),
+            data.get("ville_ar", "تونس") or "تونس",
+            data.get("pied_ar", ""),
+            data.get("gerant_fr", ""),
+            data.get("gerant_ar", ""),
+            data.get("gerant_cin", ""),
+            _fmt_date(data.get("gerant_cin_date")),
+            data.get("logo_path", ""),
+            est_defaut,
+        ))
+        return cur.lastrowid if cur.lastrowid is not None else 0
+
+
+def update_societe(societe_id: int, data: dict):
+    allowed = {
+        "type_personne", "nom", "matricule_fiscal",
+        "entete_fr_titre", "entete_fr_sous_titre", "entete_fr_details", "ville_fr", "pied_fr",
+        "entete_ar_titre", "entete_ar_sous_titre", "entete_ar_details", "ville_ar", "pied_ar",
+        "gerant_fr", "gerant_ar", "gerant_cin", "gerant_cin_date",
+        "logo_path", "est_defaut", "actif",
+    }
+    cols = {k: v for k, v in data.items() if k in allowed}
+    if not cols:
+        return
+    with DB() as conn:
+        if cols.get("est_defaut"):
+            conn.execute("UPDATE societes SET est_defaut=0")
+        sets = ", ".join(f"{k}=?" for k in cols)
+        conn.execute(f"UPDATE societes SET {sets} WHERE id=?", list(cols.values()) + [societe_id])
+
+
+def set_default_societe(societe_id: int):
+    with DB() as conn:
+        conn.execute("UPDATE societes SET est_defaut=0")
+        conn.execute("UPDATE societes SET est_defaut=1, actif=1 WHERE id=?", (societe_id,))
+
+
+def delete_societe(societe_id: int):
+    with DB() as conn:
+        conn.execute("UPDATE cheques SET societe_id=NULL WHERE societe_id=?", (societe_id,))
+        conn.execute("UPDATE dossiers SET societe_id=NULL WHERE societe_id=?", (societe_id,))
+        conn.execute("DELETE FROM societes WHERE id=?", (societe_id,))
+        # Si aucune société par défaut ne reste, promouvoir la première restante
+        rem = conn.execute("SELECT id FROM societes WHERE est_defaut=1 LIMIT 1").fetchone()
+        if not rem:
+            first = conn.execute("SELECT id FROM societes ORDER BY id ASC LIMIT 1").fetchone()
+            if first:
+                conn.execute("UPDATE societes SET est_defaut=1 WHERE id=?", (first[0],))
+
+
+def stats_par_societe() -> list[dict]:
+    """Classement des effets et dossiers par société émettrice du certificat (inclut 'Non précisée')."""
+    rows = query("""
+        SELECT
+            COALESCE(s.id, -1)                                        AS societe_id,
+            COALESCE(s.nom, '— Non précisée —')                       AS societe_nom,
+            COALESCE(s.type_personne, '')                             AS type_personne,
+            COALESCE(s.matricule_fiscal, '')                          AS matricule_fiscal,
+            COALESCE(s.est_defaut, 0)                                 AS est_defaut,
+            COUNT(DISTINCT c.dossier_id)                              AS nb_dossiers,
+            COUNT(c.id)                                               AS nb_effets,
+            SUM(CASE WHEN COALESCE(c.type_effet,'cheque')='traite' THEN 1 ELSE 0 END) AS nb_traites,
+            SUM(CASE WHEN c.statut_cheque = 'impaye' THEN 1 ELSE 0 END)               AS nb_impayes,
+            SUM(CASE WHEN c.statut_cheque = 'regle' THEN 1 ELSE 0 END)                AS nb_regles,
+            SUM(CASE WHEN COALESCE(c.certificat_paiement,0)=1 THEN 1 ELSE 0 END)      AS nb_certificats,
+            ROUND(COALESCE(SUM(c.montant), 0), 3)                     AS total_montant,
+            ROUND(COALESCE(SUM(CASE WHEN c.statut_cheque != 'regle' THEN c.montant ELSE 0 END), 0), 3) AS montant_impaye,
+            ROUND(COALESCE(SUM(CASE WHEN c.statut_cheque = 'regle' THEN c.montant ELSE 0 END), 0), 3)  AS montant_regle
+        FROM cheques c
+        LEFT JOIN societes s ON c.societe_id = s.id
+        GROUP BY COALESCE(s.id, -1)
+        ORDER BY CASE WHEN s.id IS NULL THEN 1 ELSE 0 END, total_montant DESC, societe_nom ASC
+    """)
+    return rows
+
+
+def set_certificat_paiement_cheque(
+    cheque_id: int,
+    existe: bool,
+    date_cert: str = "",
+    ref_cert: str = "",
+):
+    """Met à jour la présence et les métadonnées du certificat de paiement d'un chèque."""
+    set_certificat_paiement_cheques([cheque_id], existe, date_cert, ref_cert)
+
+
+def set_certificat_paiement_cheques(
+    cheque_ids: list[int],
+    existe: bool,
+    date_cert: str = "",
+    ref_cert: str = "",
+):
+    """Met à jour la présence du certificat de paiement sur un ou plusieurs chèques."""
+    if not cheque_ids:
+        return
+    from datetime import date as _date
+    val = 1 if existe else 0
+    dt = _fmt_date(date_cert) if existe else ""
+    if existe and not dt:
+        dt = _date.today().isoformat()
+    ref = (ref_cert or "").strip() if existe else ""
+    placeholders = ",".join("?" * len(cheque_ids))
+    with DB() as conn:
+        conn.execute(
+            f"""
+            UPDATE cheques
+            SET certificat_paiement=?, certificat_paiement_date=?, certificat_paiement_ref=?
+            WHERE id IN ({placeholders})
+            """,
+            (val, dt, ref, *cheque_ids),
+        )
+
+
+def set_certificat_paiement(
+    dossier_id: int,
+    existe: bool,
+    date_cert: str = "",
+    ref_cert: str = "",
+):
+    """Compatibilité : met à jour tous les chèques d'un dossier."""
+    cids = [r["id"] for r in query("SELECT id FROM cheques WHERE dossier_id=?", (dossier_id,))]
+    set_certificat_paiement_cheques(cids, existe, date_cert, ref_cert)
