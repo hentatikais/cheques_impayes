@@ -9,8 +9,8 @@ from version import APP_ID
 
 
 def is_frozen() -> bool:
-    """True lorsque l'application tourne en exécutable PyInstaller / Velopack."""
-    return bool(getattr(sys, "frozen", False))
+    """True lorsque l'application tourne en exécutable Nuitka / PyInstaller / Velopack."""
+    return bool(getattr(sys, "frozen", False)) or ("__compiled__" in globals())
 
 
 def resource_dir() -> Path:
@@ -18,6 +18,8 @@ def resource_dir() -> Path:
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
         return Path(meipass)
+    if is_frozen():
+        return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent.parent
 
 

@@ -1,4 +1,4 @@
-name: Build & Release Velopack (Windows)
+name: Build & Release Nuitka + Velopack (Windows)
 
 on:
   push:
@@ -27,6 +27,15 @@ jobs:
         with:
           dotnet-version: "8.0.x"
 
+      - name: Cache Nuitka (MinGW64, ccache & objets C)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\AppData\Local\Nuitka\Nuitka\Cache
+          key: nuitka-win-py312-${{ hashFiles('requirements.txt', 'build_velopack.ps1') }}
+          restore-keys: |
+            nuitka-win-py312-
+
       - name: Install Python dependencies & Velopack CLI
         shell: pwsh
         run: |
@@ -53,21 +62,10 @@ jobs:
         run: |
           vpk download github --repoUrl "https://github.com/${{ github.repository }}" --token "${{ secrets.GITHUB_TOKEN }}" --outputDir Releases
 
-      - name: Build with PyInstaller
+      - name: Compile with Nuitka & Pack with Velopack
         shell: pwsh
         run: |
-          pyinstaller --clean --noconfirm cheques_impayes.spec
-
-      - name: Pack with Velopack
-        shell: pwsh
-        run: |
-          vpk pack `
-            --packId ChequesImpayes `
-            --packVersion "${{ steps.ver.outputs.version }}" `
-            --packDir dist\ChequesImpayes `
-            --mainExe ChequesImpayes.exe `
-            --packTitle "Gestion Chèques Impayés" `
-            --outputDir Releases
+          .\build_velopack.ps1 -Version "${{ steps.ver.outputs.version }}"
 
       - name: Upload GitHub Release via Velopack
         shell: pwsh

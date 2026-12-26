@@ -17,13 +17,17 @@ app.log
 *.log
 scratch/
 
-# Python / Build / Velopack
+# Python / Build / Nuitka / Velopack
 __pycache__/
 *.py[cod]
 *$py.class
 .venv/
 venv/
 build/
+build_nuitka/
+*.build/
+*.dist/
+*.onefile-build/
 dist/
 Releases/
 nupkg/

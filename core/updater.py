@@ -27,7 +27,7 @@ def get_installed_version() -> str:
         mgr = velopack.UpdateManager()
         ver = mgr.get_current_version()
         if ver:
-            return str(ver)
+            return ver
     except Exception:
         pass
     return APP_VERSION
