@@ -679,7 +679,7 @@ class AuditLogTab(QWidget):
 
         self._cmb_act = QComboBox()
         self._cmb_act.addItem("Toutes les actions", None)
-        for act in ("PAIEMENT_AJOUT", "PAIEMENT_SUPPR", "REMISE_CAISSE", "CHEQUE_MODIF", "CERTIFICAT_DELIVRE", "CHEQUE_SUPPR", "DOSSIER_SUPPR"):
+        for act in ("PAIEMENT_AJOUT", "PAIEMENT_SUPPR", "REMISE_CAISSE", "CHEQUE_MODIF", "CERTIFICAT_DELIVRE", "TRAITE_PROCEDURE", "CHEQUE_SUPPR", "DOSSIER_SUPPR"):
             self._cmb_act.addItem(act, act)
         self._cmb_act.currentIndexChanged.connect(self.refresh)
         bar.addWidget(self._cmb_act)

@@ -471,7 +471,8 @@ class SolderDialog(QDialog):
             frais_chq = float(raw_frais) if raw_frais is not None else 10.0
         except Exception:
             frais_chq = 10.0
-        frais   = round(len(selected) * frais_chq, 3)
+        frais_protet_tot = round(sum(float(c.get("frais_protet") or 0) for c in selected), 3)
+        frais   = round(len(selected) * frais_chq + frais_protet_tot, 3)
 
         # Calcul des intérêts TITRE PAR TITRE sur le reste dû (art. 391 chèque / art. 311 traite)
         interets = 0.0

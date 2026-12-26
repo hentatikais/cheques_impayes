@@ -327,17 +327,18 @@ def fiche_dossier(dossier_id: int, output_path: str):
     interets   = float(dos.get("interets_courus") or 0)
     frais_bq   = float(dos.get("frais_bancaires") or 0)
     frais_mdm  = float(dos.get("frais_mdm") or 0)
-    frais_huis = float(dos.get("frais_huissier") or 0)
+    frais_prot = float(dos.get("total_frais_protet") or 0)
+    frais_huis = round(float(dos.get("frais_huissier") or 0) + frais_prot, 3)
     total      = float(dos.get("total_creance") or montant+interets+frais_bq+frais_mdm+frais_huis)
 
     calc_data = [
         ["Composante", "Montant"],
-        ["Capital (chèque)", fmt_money(montant)],
+        ["Capital (effets)", fmt_money(montant)],
         [f"Intérêts légaux ({dos.get('taux_interet',8)}%/an · {dos.get('anciennete_jours',0)} j)",
          fmt_money(interets)],
         ["Frais bancaires de retour", fmt_money(frais_bq)],
         ["Frais de mise en demeure",  fmt_money(frais_mdm)],
-        ["Frais huissier / poursuite",fmt_money(frais_huis)],
+        ["Frais protêt / huissier / poursuite", fmt_money(frais_huis)],
         ["TOTAL CRÉANCE RÉCLAMÉE",    fmt_money(total)],
     ]
     calc_table = Table(calc_data, colWidths=[13*cm, 5*cm])
@@ -350,6 +351,47 @@ def fiche_dossier(dossier_id: int, output_path: str):
     calc_table.setStyle(c_style)
     story.append(calc_table)
     story.append(Spacer(1, 0.3*cm))
+
+    # ── Détails cambiaires (Traites / Lettres de change) ─────────────────
+    chqs_dos = dao.list_cheques(dossier_id)
+    traites_dos = [c for c in chqs_dos if (c.get("type_effet") or "cheque").strip().lower() == "traite"]
+    if traites_dos:
+        story.append(Paragraph("DÉTAILS CAMBIAIRES — TRAITES / LETTRES DE CHANGE", styles["SectionHdr"]))
+        tr_rows = [["N° Traite", "Échéance", "Acceptée", "Avaliseur", "Protêt / Huissier", "Frais protêt", "Injonction de payer"]]
+        for tr in traites_dos:
+            prot_s = (
+                f"Oui {fmt_dt(tr.get('protet_date'))}" + (f" ({tr.get('huissier_nom')})" if tr.get("huissier_nom") else "")
+                if tr.get("protet_recu")
+                else ("Sans protêt" if tr.get("sans_protet") else "Non")
+            )
+            inj_short_map = {
+                "mise_en_demeure": "MDM huissier",
+                "requete": "Requête inj.",
+                "ordonnance": "Ordonnance",
+                "signifiee": "Signifiée",
+                "opposition": "Opposition",
+                "execution": "Exécution",
+            }
+            inj_code = str(tr.get("injonction_statut") or "")
+            inj_s = inj_short_map.get(inj_code, "—") if inj_code else "—"
+            if inj_code and tr.get("injonction_ref"):
+                inj_s += f" ({tr.get('injonction_ref')})"
+            tr_rows.append([
+                str(tr.get("numero_cheque") or ""),
+                fmt_dt(tr.get("date_echeance") or tr.get("date_cheque")),
+                "Oui" if tr.get("acceptee", 1) else "Non",
+                (tr.get("avaliseur") or "—")[:20],
+                Paragraph(prot_s, styles["Small"]),
+                fmt_money(float(tr.get("frais_protet") or 0)),
+                Paragraph(inj_s, styles["Small"]),
+            ])
+        tr_table = Table(tr_rows, colWidths=[2.3*cm, 2.0*cm, 1.5*cm, 2.8*cm, 3.6*cm, 2.2*cm, 3.6*cm])
+        ts_tr = _table_style_default(BLUE)
+        ts_tr.add("FONTSIZE", (0, 0), (-1, -1), 7.5)
+        ts_tr.add("ALIGN", (5, 0), (5, -1), "RIGHT")
+        tr_table.setStyle(ts_tr)
+        story.append(tr_table)
+        story.append(Spacer(1, 0.3*cm))
 
     # ── Historique actions ───────────────────────────────────────────────
     if actions:
@@ -388,12 +430,156 @@ def fiche_dossier(dossier_id: int, output_path: str):
     story.append(Spacer(1, 0.5*cm))
     story.append(HRFlowable(width="100%", thickness=0.5, color=GRAY_L))
     story.append(Paragraph(
-        "Code de Commerce tunisien art. 410-412 · Code Pénal art. 411 bis · "
-        f"Taux BCT {params.get('taux_interet_legal','8')}%/an. "
-        "Document confidentiel.",
+        "Code de Commerce tunisien (Loi n° 2024-41 · chèques art. 372-412 · traites art. 269-338) · "
+        f"Taux BCT {params.get('taux_interet_legal','8')}%/an. Document confidentiel.",
         styles["Legal"]
     ))
 
+    doc.build(story)
+
+
+def mise_en_demeure_traite(dossier_id: int, output_path: str):
+    """Génère une Mise en demeure de payer une ou plusieurs traites impayées (art. 308-311 C.com / art. 59 CPCC)."""
+    dos = dao.get_dossier(dossier_id)
+    if not dos:
+        raise ValueError(f"Dossier {dossier_id} introuvable")
+    all_chqs = dao.list_cheques(dossier_id)
+    traites = [
+        c for c in all_chqs
+        if (c.get("type_effet") or "cheque").strip().lower() == "traite"
+        and c.get("statut_cheque") not in ("regle", "irrecouvrables")
+    ]
+    if not traites:
+        raise ValueError("Aucune traite impayée dans ce dossier.")
+
+    params = dao.get_all_params()
+    soc_nom = params.get("societe_nom", "Votre Société")
+    soc_mf  = params.get("societe_mf", "")
+    taux_def = float(dos.get("taux_interet") or params.get("taux_interet_legal") or 8.0)
+    frais_def = float(params.get("frais_bancaires_defaut") or 10.0)
+
+    # Si toutes les traites appartiennent à la même société émettrice, utiliser son nom
+    sids = {c.get("societe_id") for c in traites if c.get("societe_id") is not None}
+    if len(sids) == 1:
+        soc_obj = dao.get_societe(next(iter(sids)))
+        if soc_obj:
+            soc_nom = soc_obj.get("nom") or soc_nom
+            soc_mf  = soc_obj.get("matricule_fiscal") or soc_mf
+
+    doc = SimpleDocTemplate(
+        output_path, pagesize=A4,
+        leftMargin=1.8*cm, rightMargin=1.8*cm,
+        topMargin=1.6*cm, bottomMargin=1.6*cm,
+    )
+    styles = _base_styles()
+    story: list[Flowable] = []
+
+    story.append(_header_table(soc_nom, soc_mf))
+    story.append(Spacer(1, 0.4*cm))
+    story.append(Paragraph("MISE EN DEMEURE DE PAYER — LETTRE(S) DE CHANGE IMPAYÉE(S)", styles["TitleMain"]))
+    story.append(Paragraph(
+        f"Dossier N° {dos.get('numero_dossier', '')}  ·  Établie le {date.today().strftime('%d/%m/%Y')}",
+        styles["SubTitle"],
+    ))
+    story.append(HRFlowable(width="100%", thickness=1.5, color=RED))
+    story.append(Spacer(1, 0.35*cm))
+
+    avaliseurs = sorted({str(t.get("avaliseur") or "").strip() for t in traites if (t.get("avaliseur") or "").strip()})
+    dest_lines = [
+        f"<b>À l'attention du Tiré (Débiteur) :</b> {dos.get('raison_sociale') or '—'}",
+    ]
+    if dos.get("gerant"):
+        dest_lines.append(f"<b>Représenté par (Gérant) :</b> {dos.get('gerant')}" + (f" (CIN : {dos.get('cin')})" if dos.get("cin") else ""))
+    elif dos.get("cin"):
+        dest_lines.append(f"<b>N° CIN :</b> {dos.get('cin')}")
+    if dos.get("adresse"):
+        dest_lines.append(f"<b>Adresse :</b> {dos.get('adresse')}")
+    if avaliseurs:
+        dest_lines.append(f"<b>Copie solidaire à l'Avaliseur (art. 289 C.com) :</b> {', '.join(avaliseurs)}")
+
+    story.append(Paragraph("<br/>".join(dest_lines), styles["Body"]))
+    story.append(Spacer(1, 0.3*cm))
+
+    story.append(Paragraph(
+        "Madame, Monsieur,<br/><br/>"
+        f"Nous constatons que la ou les lettres de change (traites) détaillées ci-dessous, "
+        f"tirées à notre ordre et revenues impayées à leur échéance, demeurent à ce jour impayées "
+        f"malgré nos rappels :",
+        styles["Body"],
+    ))
+    story.append(Spacer(1, 0.25*cm))
+
+    today = date.today()
+    rows_tr = [["N° Traite", "Banque / Domicil.", "Échéance", "Protêt", "Capital restant", "Intérêts", "Frais"]]
+    tot_cap = tot_int = tot_frais = 0.0
+    for tr in traites:
+        cap = max(0.0, round(float(tr.get("montant") or 0) - float(tr.get("montant_rembourse") or 0) - float(tr.get("remise_principal") or 0), 3))
+        dt_ref = str(tr.get("date_echeance") or tr.get("date_cheque") or "")[:10]
+        inter = 0.0
+        if len(dt_ref) == 10 and taux_def > 0 and cap > 0:
+            try:
+                jours = max(0, (today - datetime.strptime(dt_ref, "%Y-%m-%d").date()).days)
+                inter = round(cap * taux_def / 100.0 * jours / 365.0, 3)
+            except Exception:
+                inter = 0.0
+        fr = round(frais_def + float(tr.get("frais_protet") or 0), 3)
+        tot_cap += cap
+        tot_int += inter
+        tot_frais += fr
+        prot_s = f"Oui ({fmt_dt(tr.get('protet_date'))})" if tr.get("protet_recu") else ("Sans protêt" if tr.get("sans_protet") else "—")
+        rows_tr.append([
+            str(tr.get("numero_cheque") or ""),
+            (tr.get("banque") or "")[:16],
+            fmt_dt(dt_ref),
+            prot_s,
+            fmt_money(cap),
+            fmt_money(inter),
+            fmt_money(fr),
+        ])
+
+    tot_gen = round(tot_cap + tot_int + tot_frais, 3)
+    rows_tr.append(["TOTAUX", "", "", "", fmt_money(tot_cap), fmt_money(tot_int), fmt_money(tot_frais)])
+    t_tr = Table(rows_tr, colWidths=[2.6*cm, 3.0*cm, 2.2*cm, 2.5*cm, 2.7*cm, 2.3*cm, 2.1*cm])
+    st_tr = _table_style_default(RED)
+    st_tr.add("ALIGN", (4, 0), (6, -1), "RIGHT")
+    st_tr.add("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold")
+    st_tr.add("BACKGROUND", (0, -1), (-1, -1), RED_L)
+    t_tr.setStyle(st_tr)
+    story.append(t_tr)
+    story.append(Spacer(1, 0.35*cm))
+
+    story.append(Paragraph(
+        f"<b>TOTAL EXIGIBLE À CE JOUR : {fmt_money(tot_gen)}</b> "
+        f"(Capital : {fmt_money(tot_cap)} · Intérêts légaux {taux_def:.1f}%/an art. 311 C.com : {fmt_money(tot_int)} · "
+        f"Frais bancaires & protêt : {fmt_money(tot_frais)}).",
+        styles["Body"],
+    ))
+    story.append(Spacer(1, 0.3*cm))
+
+    story.append(Paragraph(
+        "En conséquence, nous vous mettons formellement en demeure de procéder au règlement intégral "
+        "de la somme susmentionnée dans un délai impératif de <b>huit (8) jours</b> à compter de la réception "
+        "de la présente.<br/><br/>"
+        "À défaut de régularisation dans ce délai, nous nous verrons contraints de transmettre le dossier "
+        "à notre avocat / huissier-notaire aux fins de dresser protêt (le cas échéant) et d'introduire une "
+        "<b>requête en injonction de payer (أمر بالدفع — art. 59 à 67 CPCC)</b> assortie de saisies exécutoires, "
+        "à vos frais exclusifs et, le cas échéant, solidairement à l'encontre de l'avaliseur (art. 289 C.com).",
+        styles["Body"],
+    ))
+    story.append(Spacer(1, 0.8*cm))
+
+    sig = Table(
+        [[Paragraph(f"<b>Pour {soc_nom}</b><br/>La Direction / Le Gérant<br/><br/><br/>Signature et cachet", styles["Body"]),
+          Paragraph(f"Fait le {date.today().strftime('%d/%m/%Y')}", styles["Body"])]],
+        colWidths=[11*cm, 6.4*cm],
+    )
+    story.append(sig)
+    story.append(Spacer(1, 0.5*cm))
+    story.append(HRFlowable(width="100%", thickness=0.5, color=GRAY_L))
+    story.append(Paragraph(
+        "Code de Commerce tunisien art. 289, 308, 311 & 335 · Code de Procédure Civile et Commerciale art. 59-67.",
+        styles["Legal"],
+    ))
     doc.build(story)
 
 

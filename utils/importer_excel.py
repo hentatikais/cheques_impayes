@@ -738,19 +738,32 @@ def import_excel(xlsx_path: str, progress_cb=None) -> dict:
                     mt_rembourse = chq.get("montant", 0) if is_regle else 0.0
                     date_remb = date.today().isoformat() if is_regle else ""
 
+                    raw_num = str(chq.get("ncheque", "") or "").strip()
+                    hint_txt = f"{raw_num} {chq.get('motif', '')} {chq.get('bc', '')}".lower()
+                    is_traite_imp = (
+                        (raw_num.isdigit() and len(raw_num) > 7)
+                        or "traite" in hint_txt
+                        or "كمبيالة" in hint_txt
+                    )
+                    t_eff = "traite" if is_traite_imp else "cheque"
+                    dt_chq = chq.get("date_cheque", "2000-01-01")
+                    dt_ech = dt_chq if is_traite_imp else ""
+
                     conn.execute("""
                         INSERT INTO cheques
-                            (dossier_id, numero_cheque, banque, montant,
-                             date_cheque, motif_refus, attestation, notes,
+                            (dossier_id, type_effet, numero_cheque, banque, montant,
+                             date_cheque, date_echeance, motif_refus, attestation, notes,
                              is_src, src_nom, emplacement_physique,
                              statut_cheque, montant_rembourse, date_remboursement)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """, (
                         dos_id,
-                        dao.normalize_numero_cheque(chq.get("ncheque", "")),
+                        t_eff,
+                        dao.normalize_numero_cheque(raw_num, type_effet=t_eff),
                         chq.get("banque", ""),
                         chq.get("montant", 0),
-                        chq.get("date_cheque", "2000-01-01"),
+                        dt_chq,
+                        dt_ech,
                         chq.get("motif", "ABSENCE DE PROVISION"),
                         chq.get("attest", 0),
                         chq.get("bc", ""),

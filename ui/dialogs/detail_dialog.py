@@ -641,6 +641,7 @@ class DetailDialog(QDialog):
         nb_tr = int(dos.get("nb_traites") or 0)
         nb_civ = int(dos.get("nb_cheques_civils") or 0)
         nb_plaf = int(dos.get("nb_cheques_plafond_depasse") or 0)
+        frais_protet_tot = float(dos.get("total_frais_protet") or 0)
 
         rows = [
             ("Capital total des effets",       fmt_money(cap),          "#1A1A2E"),
@@ -651,6 +652,8 @@ class DetailDialog(QDialog):
             (f"Frais bancaires ({nb_restant} × {frais_chq:.3f} DT)", fmt_money(nb_restant*frais_chq), "#555"),
             ("Prescription min. restante (pénal / civil)", f"{j_presc} j", C_RED if j_presc <= 30 else "#555"),
         ]
+        if frais_protet_tot > 0:
+            rows.append(("Frais de protêt / huissier (art. 311 C.com)", fmt_money(frais_protet_tot), "#854F0B"))
         if nb_tr > 0:
             rows.append(("Traites / Lettres de change", f"{nb_tr} titre(s)", "#0F6E56"))
         if nb_civ > 0:
@@ -859,9 +862,12 @@ class DetailDialog(QDialog):
         if cheque_id is None:
             return
 
-        # Lire le statut du chèque
-        rows = dao.query("SELECT statut_cheque, arp_recue, numero_cheque, is_src FROM cheques WHERE id=?",
-                         (cheque_id,))
+        # Lire le statut et le type du titre
+        rows = dao.query(
+            "SELECT statut_cheque, arp_recue, numero_cheque, is_src, COALESCE(type_effet,'cheque') AS type_effet "
+            "FROM cheques WHERE id=?",
+            (cheque_id,),
+        )
         if not rows:
             return
         chq = rows[0]
@@ -869,6 +875,7 @@ class DetailDialog(QDialog):
         has_arp    = bool(chq.get("arp_recue"))
         num        = chq.get("numero_cheque", f"#{cheque_id}")
         is_src     = bool(chq.get("is_src", 0))
+        is_traite  = (chq.get("type_effet") or "cheque").strip().lower() == "traite"
 
         menu = QMenu(self)
         menu.setStyleSheet(
@@ -878,26 +885,32 @@ class DetailDialog(QDialog):
         )
 
         if statut != "regle":
-            if not has_arp:
-                act_arp = menu.addAction("🏦  Enregistrer une ARP")
-                act_arp.triggered.connect(lambda: self._open_arp(cheque_id))
+            if is_traite:
+                act_prot = menu.addAction("⚖️  Protêt & Injonction de payer (traite)…")
+                act_prot.triggered.connect(lambda: self._open_protet_injonction(cheque_id))
+                act_mdm = menu.addAction("📄  Mise en demeure traite (PDF)…")
+                act_mdm.triggered.connect(self._export_mdm_traite)
             else:
-                act_enc = menu.addAction("✅  Encaisser le chèque (ARP déjà reçue)")
-                act_enc.triggered.connect(lambda: self._open_arp(cheque_id))
-                act_arp2 = menu.addAction("🔄  Modifier / Corriger l'ARP")
-                act_arp2.triggered.connect(lambda: self._open_arp(cheque_id))
+                if not has_arp:
+                    act_arp = menu.addAction("🏦  Enregistrer une ARP")
+                    act_arp.triggered.connect(lambda: self._open_arp(cheque_id))
+                else:
+                    act_enc = menu.addAction("✅  Encaisser le chèque (ARP déjà reçue)")
+                    act_enc.triggered.connect(lambda: self._open_arp(cheque_id))
+                    act_arp2 = menu.addAction("🔄  Modifier / Corriger l'ARP")
+                    act_arp2.triggered.connect(lambda: self._open_arp(cheque_id))
             menu.addSeparator()
 
-        act_edit = menu.addAction("✏️  Modifier le chèque")
+        act_edit = menu.addAction("✏️  Modifier la traite" if is_traite else "✏️  Modifier le chèque")
         act_edit.triggered.connect(lambda: self._edit_cheque(cheque_id))
 
         act_att = menu.addAction("📜  Attestation de paiement (FR / AR)")
         act_att.triggered.connect(lambda: self._open_attestation_cheque(cheque_id))
 
-        act_cert = menu.addAction("✅  Certificat de paiement (ce chèque)…")
+        act_cert = menu.addAction("✅  Certificat de paiement (cette traite)…" if is_traite else "✅  Certificat de paiement (ce chèque)…")
         act_cert.triggered.connect(lambda: self._edit_certificat(cheque_id))
 
-        act_del = menu.addAction(f"🗑  Supprimer le chèque N° {num}")
+        act_del = menu.addAction(f"🗑  Supprimer la traite N° {num}" if is_traite else f"🗑  Supprimer le chèque N° {num}")
         act_del.triggered.connect(lambda: self._delete_cheque(cheque_id))
 
         menu.addSeparator()
@@ -960,6 +973,130 @@ class DetailDialog(QDialog):
         if dlg.exec():
             self._load()
             self._refresh_parent()
+
+    def _open_protet_injonction(self, cheque_id: int):
+        """Dialogue dédié au protêt (huissier-notaire) et au suivi d'injonction de payer d'une traite."""
+        from PySide6.QtCore import QDate
+        from PySide6.QtWidgets import QCheckBox, QDateEdit, QDoubleSpinBox, QLineEdit, QTextEdit
+
+        chq = dao.get_cheque(cheque_id)
+        if not chq:
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"⚖️ Protêt & Injonction de payer — Traite N° {chq.get('numero_cheque', '')}")
+        dlg.setMinimumWidth(480)
+        lay = QVBoxLayout(dlg)
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        chk_prot = QCheckBox("Protêt faute de paiement dressé (art. 308 C.com)")
+        chk_prot.setChecked(bool(chq.get("protet_recu")))
+        dt_prot = QDateEdit()
+        dt_prot.setCalendarPopup(True)
+        dt_prot.setDisplayFormat("dd/MM/yyyy")
+        qpd = QDate.fromString(str(chq.get("protet_date") or "")[:10], "yyyy-MM-dd")
+        dt_prot.setDate(qpd if qpd.isValid() else QDate.currentDate())
+        dt_prot.setEnabled(chk_prot.isChecked())
+        ed_huiss = QLineEdit(str(chq.get("huissier_nom") or ""))
+        ed_huiss.setPlaceholderText("Nom de l'huissier-notaire")
+        ed_huiss.setEnabled(chk_prot.isChecked())
+        chk_prot.toggled.connect(dt_prot.setEnabled)
+        chk_prot.toggled.connect(ed_huiss.setEnabled)
+
+        sp_frais = QDoubleSpinBox()
+        sp_frais.setRange(0, 99999)
+        sp_frais.setDecimals(3)
+        sp_frais.setSuffix(" DT")
+        sp_frais.setValue(float(chq.get("frais_protet") or 0))
+
+        cmb_inj = QComboBox()
+        for code, lbl in dao.INJONCTION_STATUTS:
+            cmb_inj.addItem(lbl, code)
+        cur_inj = str(chq.get("injonction_statut") or "")
+        idx_i = cmb_inj.findData(cur_inj)
+        if idx_i >= 0:
+            cmb_inj.setCurrentIndex(idx_i)
+
+        dt_inj = QDateEdit()
+        dt_inj.setCalendarPopup(True)
+        dt_inj.setDisplayFormat("dd/MM/yyyy")
+        qid = QDate.fromString(str(chq.get("injonction_date") or "")[:10], "yyyy-MM-dd")
+        dt_inj.setDate(qid if qid.isValid() else QDate.currentDate())
+        dt_inj.setEnabled(bool(cur_inj))
+
+        ed_ref = QLineEdit(str(chq.get("injonction_ref") or ""))
+        ed_ref.setPlaceholderText("N° affaire / ordonnance (art. 59 CPCC)")
+        ed_ref.setEnabled(bool(cur_inj))
+        cmb_inj.currentIndexChanged.connect(
+            lambda _i=0: (
+                dt_inj.setEnabled(bool(cmb_inj.currentData())),
+                ed_ref.setEnabled(bool(cmb_inj.currentData())),
+            )
+        )
+
+        ed_notes = QTextEdit()
+        ed_notes.setPlaceholderText("Remarques sur la procédure (signification, tribunal, avaliseur…)")
+        ed_notes.setFixedHeight(64)
+
+        form.addRow("", chk_prot)
+        form.addRow("Date du protêt :", dt_prot)
+        form.addRow("Huissier-notaire :", ed_huiss)
+        form.addRow("Frais protêt / huissier :", sp_frais)
+        form.addRow("Étape injonction :", cmb_inj)
+        form.addRow("Date étape :", dt_inj)
+        form.addRow("N° affaire / ordonnance :", ed_ref)
+        form.addRow("Notes :", ed_notes)
+        lay.addLayout(form)
+
+        brow = QHBoxLayout()
+        brow.addStretch()
+        b_cancel = SecondaryButton("Annuler")
+        b_cancel.clicked.connect(dlg.reject)
+        b_save = PrimaryButton("Enregistrer")
+        brow.addWidget(b_cancel)
+        brow.addWidget(b_save)
+        lay.addLayout(brow)
+
+        def _save():
+            try:
+                dao.enregistrer_protet_injonction(
+                    cheque_id=cheque_id,
+                    protet_recu=chk_prot.isChecked(),
+                    protet_date=dt_prot.date().toString("yyyy-MM-dd") if chk_prot.isChecked() else "",
+                    huissier_nom=ed_huiss.text().strip() if chk_prot.isChecked() else "",
+                    frais_protet=sp_frais.value(),
+                    injonction_statut=str(cmb_inj.currentData() or ""),
+                    injonction_ref=ed_ref.text().strip(),
+                    injonction_date=dt_inj.date().toString("yyyy-MM-dd") if cmb_inj.currentData() else "",
+                    notes=ed_notes.toPlainText().strip(),
+                )
+                dlg.accept()
+            except Exception as e:
+                QMessageBox.critical(dlg, "Erreur", str(e))
+
+        b_save.clicked.connect(_save)
+        if dlg.exec():
+            self._load()
+            self._refresh_parent()
+
+    def _export_mdm_traite(self):
+        from PySide6.QtWidgets import QFileDialog
+        from reports.pdf_generator import mise_en_demeure_traite
+        dos = dao.get_dossier(self._did)
+        num = dos.get("numero_dossier", f"dossier_{self._did}") if dos else f"dossier_{self._did}"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Enregistrer la mise en demeure traite (PDF)",
+            f"MiseEnDemeure_Traite_{num}.pdf", "Fichiers PDF (*.pdf)"
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".pdf"):
+            path += ".pdf"
+        try:
+            mise_en_demeure_traite(self._did, path)
+            QMessageBox.information(self, "PDF généré", f"✅ Mise en demeure enregistrée :\n{path}")
+        except Exception as e:
+            QMessageBox.critical(self, "Erreur PDF", f"Impossible de générer le PDF :\n{e}")
 
     def _open_attestation_cheque(self, cheque_id: int):
         from ui.dialogs.attestation_dialog import AttestationDialog

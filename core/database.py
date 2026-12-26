@@ -173,6 +173,10 @@ CREATE TABLE IF NOT EXISTS cheques (
     protet_recu       INTEGER DEFAULT 0,          -- traite : protêt dressé par huissier-notaire
     protet_date       TEXT DEFAULT '',            -- traite : date du protêt
     huissier_nom      TEXT DEFAULT '',            -- traite : huissier-notaire
+    frais_protet      REAL DEFAULT 0,             -- traite : frais de protêt / huissier récupérables (art. 311 C.com)
+    injonction_statut TEXT DEFAULT '',            -- traite : mise_en_demeure / requete / ordonnance / signifiee / opposition / execution
+    injonction_ref    TEXT DEFAULT '',            -- traite : N° affaire / ordonnance injonction de payer (art. 59 CPCC)
+    injonction_date   TEXT DEFAULT '',            -- traite : date du jalon d'injonction
     rib_tire          TEXT DEFAULT '',            -- traite : RIB / domiciliation du tiré
     motif_refus       TEXT DEFAULT '',
     attestation       INTEGER DEFAULT 0,          -- 0=non 1=oui
@@ -485,7 +489,11 @@ SELECT
         ELSE 0 END),
     3) AS interets_courus,
 
-    -- Total créance restante = capital restant + intérêts (titre par titre) + frais bancaires paramétrés (aligné sur v_stats)
+    -- Frais de protêt / huissier récupérables sur traites actives (art. 311 C.com)
+    ROUND(SUM(CASE WHEN c.statut_cheque NOT IN ('regle','irrecouvrables')
+              THEN COALESCE(c.frais_protet, 0) ELSE 0 END), 3) AS total_frais_protet,
+
+    -- Total créance restante = capital restant + intérêts (titre par titre) + frais bancaires + frais protêt (aligné sur v_stats)
     ROUND(
         SUM(CASE WHEN c.statut_cheque NOT IN ('regle','irrecouvrables') THEN
             MAX(0, c.montant - COALESCE(c.montant_rembourse, 0) - COALESCE(c.remise_principal, 0)) ELSE 0 END)
@@ -500,7 +508,8 @@ SELECT
                 END
               ) AS REAL)) / 365.0)
             ELSE 0 END)
-        + COUNT(CASE WHEN c.statut_cheque NOT IN ('regle','irrecouvrables') THEN 1 END) * CAST(COALESCE((SELECT valeur FROM parametres WHERE cle='frais_bancaires_defaut'), '10.0') AS REAL),
+        + COUNT(CASE WHEN c.statut_cheque NOT IN ('regle','irrecouvrables') THEN 1 END) * CAST(COALESCE((SELECT valeur FROM parametres WHERE cle='frais_bancaires_defaut'), '10.0') AS REAL)
+        + SUM(CASE WHEN c.statut_cheque NOT IN ('regle','irrecouvrables') THEN COALESCE(c.frais_protet, 0) ELSE 0 END),
     3) AS total_creance,
 
     -- Dernière action
@@ -566,6 +575,7 @@ SELECT
                          END
                      ) AS REAL)) / 365.0)
                    + CAST(COALESCE((SELECT valeur FROM parametres WHERE cle='frais_bancaires_defaut'), '10.0') AS REAL)
+                   + COALESCE(c.frais_protet, 0)
               ELSE 0 END),3)                                                                          AS total_creance,
     ROUND(SUM(CASE WHEN c.statut_cheque='regle'
               THEN c.montant ELSE 0 END),3)                        AS regle_montant,
@@ -732,6 +742,10 @@ def _migrate_db(conn: sqlite3.Connection):
         "ALTER TABLE cheques ADD COLUMN protet_recu INTEGER DEFAULT 0",
         "ALTER TABLE cheques ADD COLUMN protet_date TEXT DEFAULT ''",
         "ALTER TABLE cheques ADD COLUMN huissier_nom TEXT DEFAULT ''",
+        "ALTER TABLE cheques ADD COLUMN frais_protet REAL DEFAULT 0",
+        "ALTER TABLE cheques ADD COLUMN injonction_statut TEXT DEFAULT ''",
+        "ALTER TABLE cheques ADD COLUMN injonction_ref TEXT DEFAULT ''",
+        "ALTER TABLE cheques ADD COLUMN injonction_date TEXT DEFAULT ''",
         "ALTER TABLE cheques ADD COLUMN rib_tire TEXT DEFAULT ''",
         "UPDATE cheques SET type_effet = 'cheque' WHERE type_effet IS NULL OR type_effet = ''",
         "CREATE INDEX IF NOT EXISTS idx_chq_type ON cheques(type_effet)",

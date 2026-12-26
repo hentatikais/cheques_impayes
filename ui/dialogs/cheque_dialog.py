@@ -238,6 +238,48 @@ class ChequeDialog(QDialog):
         self._prot_meta_w = QWidget()
         self._prot_meta_w.setLayout(prot_row)
 
+        self._frais_protet = QDoubleSpinBox()
+        self._frais_protet.setRange(0, 99999)
+        self._frais_protet.setDecimals(3)
+        self._frais_protet.setSuffix(" DT")
+        self._frais_protet.setValue(float(self._edit.get("frais_protet") or 0))
+        self._frais_protet.setFixedHeight(30)
+
+        self._inj_statut = QComboBox()
+        self._inj_statut.setFixedHeight(30)
+        for code, lbl in dao.INJONCTION_STATUTS:
+            self._inj_statut.addItem(lbl, code)
+        cur_inj = str(self._edit.get("injonction_statut") or "")
+        idx_inj = self._inj_statut.findData(cur_inj)
+        if idx_inj >= 0:
+            self._inj_statut.setCurrentIndex(idx_inj)
+
+        raw_id = str(self._edit.get("injonction_date") or "")[:10]
+        qid = QDate.fromString(raw_id, "yyyy-MM-dd")
+        self._inj_date = QDateEdit()
+        self._inj_date.setCalendarPopup(True)
+        self._inj_date.setDisplayFormat("dd/MM/yyyy")
+        self._inj_date.setDate(qid if qid.isValid() else QDate.currentDate())
+        self._inj_date.setEnabled(bool(cur_inj))
+        self._inj_date.setFixedHeight(30)
+        self._inj_ref = QLineEdit(self._edit.get("injonction_ref") or "")
+        self._inj_ref.setPlaceholderText("N° affaire / ordonnance (art. 59 CPCC)")
+        self._inj_ref.setEnabled(bool(cur_inj))
+        self._inj_ref.setFixedHeight(30)
+        self._inj_statut.currentIndexChanged.connect(
+            lambda _i=0: (
+                self._inj_date.setEnabled(bool(self._inj_statut.currentData())),
+                self._inj_ref.setEnabled(bool(self._inj_statut.currentData())),
+            )
+        )
+        inj_row = QHBoxLayout()
+        inj_row.setContentsMargins(0, 0, 0, 0)
+        inj_row.setSpacing(6)
+        inj_row.addWidget(self._inj_date)
+        inj_row.addWidget(self._inj_ref, 1)
+        self._inj_meta_w = QWidget()
+        self._inj_meta_w.setLayout(inj_row)
+
         self._form = form
         self._lbl_num = QLabel("N° Chèque *")
         self._lbl_date = QLabel("Date émission *")
@@ -255,6 +297,9 @@ class ChequeDialog(QDialog):
         form.addRow("",                     self._sans_protet)
         form.addRow("",                     self._protet_recu)
         form.addRow("Date / Huissier",      self._prot_meta_w)
+        form.addRow("Frais protêt/huiss.",  self._frais_protet)
+        form.addRow("Injonction de payer",  self._inj_statut)
+        form.addRow("Date / N° affaire",    self._inj_meta_w)
         form.addRow("Société (certificat)", soc_w)
         form.addRow("Motif refus",          self._motif)
         form.addRow("",                     self._attest)
@@ -359,6 +404,7 @@ class ChequeDialog(QDialog):
         for w in (
             self._date_echeance, self._rib_tire, self._avaliseur,
             self._acceptee, self._sans_protet, self._protet_recu, self._prot_meta_w,
+            self._frais_protet, self._inj_statut, self._inj_meta_w,
         ):
             self._form.setRowVisible(w, is_tr)
         self._update_legal_badge()
@@ -412,6 +458,10 @@ class ChequeDialog(QDialog):
         prot_ok = is_tr and self._protet_recu.isChecked()
         prot_dt = self._protet_date.date().toString("yyyy-MM-dd") if prot_ok else ""
         huiss = self._huissier.text().strip() if prot_ok else ""
+        frais_prot = float(self._frais_protet.value()) if is_tr else 0.0
+        inj_st = str(self._inj_statut.currentData() or "") if is_tr else ""
+        inj_dt = self._inj_date.date().toString("yyyy-MM-dd") if inj_st else ""
+        inj_ref = self._inj_ref.text().strip() if inj_st else ""
 
         from ui.dialogs.societe_dialog import resolve_societe_id
         soc_id = resolve_societe_id(self._societe)
@@ -436,6 +486,10 @@ class ChequeDialog(QDialog):
                     "protet_recu":              1 if prot_ok else 0,
                     "protet_date":              prot_dt,
                     "huissier_nom":             huiss,
+                    "frais_protet":             frais_prot,
+                    "injonction_statut":        inj_st,
+                    "injonction_ref":           inj_ref,
+                    "injonction_date":          inj_dt,
                     "rib_tire":                 self._rib_tire.text().strip() if is_tr else "",
                     "motif_refus":              self._motif.currentText(),
                     "attestation":              1 if (not is_tr and self._attest.isChecked()) else 0,
@@ -468,6 +522,10 @@ class ChequeDialog(QDialog):
                     protet_recu              = prot_ok,
                     protet_date              = prot_dt,
                     huissier_nom             = huiss,
+                    frais_protet             = frais_prot,
+                    injonction_statut        = inj_st,
+                    injonction_ref           = inj_ref,
+                    injonction_date          = inj_dt,
                     rib_tire                 = self._rib_tire.text().strip() if is_tr else "",
                 )
             self.accept()

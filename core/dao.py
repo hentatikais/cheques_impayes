@@ -622,20 +622,26 @@ def add_cheque(dossier_id: int, numero: str, banque: str, montant: float,
                protet_recu: bool = False,
                protet_date: str = "",
                huissier_nom: str = "",
+               frais_protet: float = 0.0,
+               injonction_statut: str = "",
+               injonction_ref: str = "",
+               injonction_date: str = "",
                rib_tire: str = "") -> int:
     c_cert = 1 if certificat_paiement else 0
     c_dt = _fmt_date(certificat_paiement_date) if c_cert else ""
     c_ref = (certificat_paiement_ref or "").strip() if c_cert else ""
     t_eff = (type_effet or "cheque").strip().lower()
     num_norm = normalize_numero_cheque(numero, type_effet=t_eff)
+    inj_st = (injonction_statut or "").strip()
     with DB() as conn:
         cur = conn.execute("""
             INSERT INTO cheques (dossier_id, numero_cheque, banque, montant,
                                  date_cheque, motif_refus, attestation, notes, societe_id,
                                  certificat_paiement, certificat_paiement_date, certificat_paiement_ref,
                                  type_effet, date_presentation, date_echeance, acceptee,
-                                 avaliseur, sans_protet, protet_recu, protet_date, huissier_nom, rib_tire)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                 avaliseur, sans_protet, protet_recu, protet_date, huissier_nom,
+                                 frais_protet, injonction_statut, injonction_ref, injonction_date, rib_tire)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """, (dossier_id, num_norm, banque, montant, date_cheque,
               motif, 1 if attestation else 0, notes, societe_id,
               c_cert, c_dt, c_ref,
@@ -648,6 +654,10 @@ def add_cheque(dossier_id: int, numero: str, banque: str, montant: float,
               1 if protet_recu else 0,
               _fmt_date(protet_date) if protet_recu else "",
               (huissier_nom or "").strip() if protet_recu else "",
+              round(max(0.0, float(frais_protet or 0)), 3),
+              inj_st,
+              (injonction_ref or "").strip() if inj_st else "",
+              _fmt_date(injonction_date) if inj_st else "",
               (rib_tire or "").strip()))
         # Si le dossier était marqué comme "regle", on le repasse en "impaye"
         conn.execute("UPDATE dossiers SET statut='impaye', updated_at=strftime('%Y-%m-%dT%H:%M:%S','now') WHERE id=? AND statut='regle'", (dossier_id,))
@@ -661,7 +671,8 @@ def update_cheque(cheque_id: int, data: dict):
                "arp_recue","arp_date","arp_ref","societe_id",
                "certificat_paiement","certificat_paiement_date","certificat_paiement_ref",
                "type_effet","date_presentation","date_echeance","acceptee",
-               "avaliseur","sans_protet","protet_recu","protet_date","huissier_nom","rib_tire"}
+               "avaliseur","sans_protet","protet_recu","protet_date","huissier_nom",
+               "frais_protet","injonction_statut","injonction_ref","injonction_date","rib_tire"}
     cols = {k: v for k, v in data.items() if k in allowed}
     if not cols: return
     # Récupérer dossier_id, type_effet et champs sensibles avant la mise à jour
@@ -712,6 +723,84 @@ def update_cheque(cheque_id: int, data: dict):
     if "certificat_paiement" in cols and int(cols["certificat_paiement"] or 0) == 1 and int(old.get("certificat_paiement") or 0) == 0:
         ref_c = cols.get("certificat_paiement_ref") or ""
         log_audit("CERTIFICAT_DELIVRE", "cheque", cheque_id, f"Certificat délivré pour titre N°{num_chq} (dossier #{dossier_id})" + (f" · Réf {ref_c}" if ref_c else ""))
+
+
+INJONCTION_STATUTS: list[tuple[str, str]] = [
+    ("", "— Aucune procédure —"),
+    ("mise_en_demeure", "1. Mise en demeure (huissier)"),
+    ("requete", "2. Requête injonction de payer"),
+    ("ordonnance", "3. Ordonnance rendue (أمر بالدفع)"),
+    ("signifiee", "4. Ordonnance signifiée"),
+    ("opposition", "5. Opposition du tiré"),
+    ("execution", "6. Exécution / Saisie"),
+]
+
+INJONCTION_LABELS: dict[str, str] = dict(INJONCTION_STATUTS)
+
+
+def enregistrer_protet_injonction(
+    cheque_id: int,
+    protet_recu: bool,
+    protet_date: str = "",
+    huissier_nom: str = "",
+    frais_protet: float = 0.0,
+    injonction_statut: str = "",
+    injonction_ref: str = "",
+    injonction_date: str = "",
+    notes: str = "",
+) -> None:
+    """Met à jour le protêt et/ou le suivi d'injonction de payer d'une traite + trace dans actions & audit."""
+    chq = get_cheque(cheque_id)
+    if not chq:
+        raise ValueError("Traite introuvable.")
+    dossier_id = chq["dossier_id"]
+    inj_st = (injonction_statut or "").strip()
+    frais_val = round(max(0.0, float(frais_protet or 0)), 3)
+
+    update_cheque(cheque_id, {
+        "protet_recu": 1 if protet_recu else 0,
+        "protet_date": _fmt_date(protet_date) if protet_recu else "",
+        "huissier_nom": (huissier_nom or "").strip() if protet_recu else "",
+        "frais_protet": frais_val,
+        "injonction_statut": inj_st,
+        "injonction_ref": (injonction_ref or "").strip() if inj_st else "",
+        "injonction_date": _fmt_date(injonction_date) if inj_st else "",
+    })
+
+    # Basculer le dossier en 'judiciaire' dès la requête d'injonction de payer
+    if inj_st in ("requete", "ordonnance", "signifiee", "opposition", "execution"):
+        execute(
+            "UPDATE dossiers SET statut='judiciaire', updated_at=strftime('%Y-%m-%dT%H:%M:%S','now') "
+            "WHERE id=? AND statut NOT IN ('regle','irrecouvrables')",
+            (dossier_id,),
+        )
+    elif inj_st == "mise_en_demeure":
+        execute(
+            "UPDATE dossiers SET statut='mdm', updated_at=strftime('%Y-%m-%dT%H:%M:%S','now') "
+            "WHERE id=? AND statut IN ('impaye','relance1')",
+            (dossier_id,),
+        )
+
+    parts = [f"Traite N°{chq.get('numero_cheque', '')}"]
+    if protet_recu:
+        parts.append(f"Protêt {_fmt_date(protet_date)}" + (f" ({huissier_nom.strip()})" if huissier_nom.strip() else ""))
+    if frais_val > 0:
+        parts.append(f"Frais protêt/huissier : {frais_val:.3f} DT")
+    if inj_st:
+        lbl = INJONCTION_LABELS.get(inj_st, inj_st)
+        parts.append(f"Injonction : {lbl}" + (f" · Réf {injonction_ref.strip()}" if inj_st and injonction_ref.strip() else ""))
+    if notes.strip():
+        parts.append(notes.strip())
+
+    detail_txt = " | ".join(parts)
+    enregistrer_action(
+        dossier_id,
+        "Protêt / Injonction traite",
+        resultat=INJONCTION_LABELS.get(inj_st, "Protêt enregistré" if protet_recu else "Mis à jour"),
+        montant=frais_val,
+        notes=detail_txt,
+    )
+    log_audit("TRAITE_PROCEDURE", "cheque", cheque_id, detail_txt)
 
 
 def delete_cheque(cheque_id: int):
