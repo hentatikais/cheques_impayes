@@ -144,7 +144,7 @@ class DetailDialog(QDialog):
         chq_lay.addLayout(btn_row_chq)
         self._tbl_chq = self._make_table(
             ["Statut","N° Chèque","Banque","Montant","Versé","Empl.","Date","Société","Motif","Refus","Cert.P.","ARP"],
-            [70,100,90,85,85,80,82,110,120,48,55,75])
+            [70,100,90,85,85,80,82,110,120,78,55,75])
         self._tbl_chq.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._tbl_chq.customContextMenuRequested.connect(self._chq_context_menu)
         self._tbl_chq.cellDoubleClicked.connect(self._on_chq_double_click)
@@ -260,6 +260,20 @@ class DetailDialog(QDialog):
         fl.addWidget(self._cmb_nav_scope)
         
         fl.addStretch()
+        btn_pap = SecondaryButton("📎 Courrier Papillon (PDF)")
+        btn_pap.setToolTip("Générer un avis de régularisation pour vice de forme (Papillon de rejet)")
+        btn_pap.clicked.connect(self._export_courrier_papillon)
+        fl.addWidget(btn_pap)
+
+        self._btn_wa = SecondaryButton("💬 WhatsApp / SMS")
+        self._btn_wa.setStyleSheet(
+            "QPushButton{background:#E8F8F0;border:1px solid #A3DFC1;border-radius:6px;"
+            "padding:4px 12px;color:#0F6E56;font-weight:600;}"
+            "QPushButton:hover{background:#D1F2E2;}"
+        )
+        self._btn_wa.clicked.connect(self._open_relance_whatsapp_menu)
+        fl.addWidget(self._btn_wa)
+
         btn_close = SecondaryButton("Fermer"); btn_close.clicked.connect(self.accept)
         fl.addWidget(btn_close)
         outer.addWidget(foot)
@@ -358,7 +372,13 @@ class DetailDialog(QDialog):
             num_disp = f"📄 {num_raw}" if is_traite else num_raw
             dt_raw = str((chq.get("date_echeance") or chq.get("date_cheque") or "") if is_traite else (chq.get("date_cheque") or ""))[:10]
             dt_disp = fmt_dt(dt_raw)
-            refus_disp = ("P" if chq.get("protet_recu") else ("SP" if chq.get("sans_protet") else "—")) if is_traite else ("✓" if chq.get("attestation") else "—")
+            rejet_info = dao.classify_motif_rejet(chq.get("motif_refus")) if not is_traite else {}
+            if is_traite:
+                refus_disp = "P" if chq.get("protet_recu") else ("SP" if chq.get("sans_protet") else "—")
+            elif chq.get("attestation"):
+                refus_disp = rejet_info.get("doc_short") or "✓"
+            else:
+                refus_disp = "—"
             cells = [
                 (statut_txt, statut_txt),
                 (num_disp, num_raw),
@@ -389,6 +409,9 @@ class DetailDialog(QDialog):
                     else:
                         item.setForeground(QBrush(QColor("#A32D2D")))
                         item.setBackground(QBrush(QColor("#FCEBEB")))
+                if ci == 9 and not is_traite and chq.get("attestation") and rejet_info.get("doc_type"):
+                    item.setForeground(QBrush(QColor(rejet_info["fg"])))
+                    item.setBackground(QBrush(QColor(rejet_info["bg"])))
                 if ci == 10 and chq.get("certificat_paiement"):
                     item.setForeground(QBrush(QColor("#0F6E56")))
                     item.setBackground(QBrush(QColor("#E1F5EE")))
@@ -493,7 +516,8 @@ class DetailDialog(QDialog):
                     w.deleteLater()
 
         actions = dao.list_actions(self._did)
-        if not actions:
+        all_pays = dao.list_paiements(self._did)
+        if not actions and not all_pays:
             lbl = QLabel("Aucune action enregistrée")
             lbl.setStyleSheet("color:#888;padding:12px;")
             self._timeline_lay.addWidget(lbl); return
@@ -506,6 +530,7 @@ class DetailDialog(QDialog):
             "Plainte pénale":"#E24B4A","Retour irrécouvrabilité":"#E24B4A",
             "ARP reçue":"#1A5276",
         }
+        matched_pay_ids: set[int] = set()
         for a in actions:
             color = COLORS.get(a.get("type_action",""), "#888")
             row = QFrame()
@@ -533,6 +558,7 @@ class DetailDialog(QDialog):
                 )
                 if r_pay:
                     pay_id = r_pay[0]["id"]
+                    matched_pay_ids.add(pay_id)
                     btn_print = SecondaryButton("📄 Quittance")
                     btn_print.setFixedHeight(24)
                     btn_print.setStyleSheet(
@@ -563,6 +589,58 @@ class DetailDialog(QDialog):
                     btn_del.clicked.connect(lambda checked=False, pid=pay_id, aid=a["id"]: self._delete_paiement(pid, aid))
                     rl.addWidget(btn_del)
 
+            self._timeline_lay.addWidget(row)
+
+        # Afficher aussi les paiements sans action associée (ex: import Excel reconstitué)
+        orphan_pays = [p for p in dao.list_paiements(self._did) if p["id"] not in matched_pay_ids]
+        for p in orphan_pays:
+            pay_id = p["id"]
+            row = QFrame()
+            row.setStyleSheet("background:#F4FBF8;border-radius:8px;border-left:4px solid #1D9E75;")
+            rl = QHBoxLayout(row); rl.setContentsMargins(12,8,12,8); rl.setSpacing(10)
+            left = QVBoxLayout(); left.setSpacing(2)
+            dl = QLabel(fmt_dt(p.get("date_paiement"))); dl.setStyleSheet("color:#1D9E75;font-size:8pt;font-weight:600;border:none;")
+            mode = p.get("mode_paiement") or "Règlement"
+            tl = QLabel(f"Règlement enregistré ({mode})"); tl.setFont(_F(11,True)); tl.setStyleSheet("color:#1A1A2E;border:none;")
+            note_txt = p.get("notes") or p.get("ref_paiement") or ""
+            nl = QLabel(note_txt); nl.setStyleSheet("color:#888;font-size:8pt;border:none;"); nl.setWordWrap(True)
+            left.addWidget(dl); left.addWidget(tl); left.addWidget(nl)
+            rl.addLayout(left, 1)
+            if p.get("montant_verse") and float(p["montant_verse"]) > 0:
+                ml = QLabel(fmt_money(p["montant_verse"])); ml.setFont(_F(11,True))
+                ml.setStyleSheet("color:#0F6E56;border:none;"); rl.addWidget(ml)
+            if p.get("agent_nom"):
+                al = QLabel(f"👤 {p['agent_nom']}"); al.setStyleSheet("color:#AAA;font-size:8pt;border:none;"); rl.addWidget(al)
+
+            btn_print = SecondaryButton("📄 Quittance")
+            btn_print.setFixedHeight(24)
+            btn_print.setStyleSheet(
+                "QPushButton{background:#E1F5EE;border:1px solid #CDD5E0;"
+                "border-radius:4px;font-size:8pt;padding:0 8px;color:#0F6E56;font-weight:600;}"
+                "QPushButton:hover{background:#C8EADF;}"
+            )
+            btn_print.clicked.connect(lambda checked=False, pid=pay_id: self._print_quittance_a_posteriori(pid))
+            rl.addWidget(btn_print)
+
+            btn_att = SecondaryButton("📜 Attestation")
+            btn_att.setFixedHeight(24)
+            btn_att.setStyleSheet(
+                "QPushButton{background:#EBF5FB;border:1px solid #B5D4F4;"
+                "border-radius:4px;font-size:8pt;padding:0 8px;color:#185FA5;font-weight:600;}"
+                "QPushButton:hover{background:#D6EAF8;}"
+            )
+            btn_att.clicked.connect(lambda checked=False, pid=pay_id: self._open_attestation_paiement(pid))
+            rl.addWidget(btn_att)
+
+            btn_del = SecondaryButton("🗑 Supprimer")
+            btn_del.setFixedHeight(24)
+            btn_del.setStyleSheet(
+                "QPushButton{background:#FCEBEB;border:1px solid #E24B4A;"
+                "border-radius:4px;font-size:8pt;padding:0 8px;color:#A32D2D;font-weight:600;}"
+                "QPushButton:hover{background:#FADBD8;}"
+            )
+            btn_del.clicked.connect(lambda checked=False, pid=pay_id: self._delete_paiement(pid, 0))
+            rl.addWidget(btn_del)
             self._timeline_lay.addWidget(row)
 
     def _load_trajectoire(self):
@@ -899,6 +977,14 @@ class DetailDialog(QDialog):
                     act_enc.triggered.connect(lambda: self._open_arp(cheque_id))
                     act_arp2 = menu.addAction("🔄  Modifier / Corriger l'ARP")
                     act_arp2.triggered.connect(lambda: self._open_arp(cheque_id))
+            menu.addSeparator()
+
+        if statut in ("regle", "partiellement"):
+            act_unpay = menu.addAction(
+                f"↩️  Annuler le règlement de la traite N° {num}"
+                if is_traite else f"↩️  Annuler le règlement du chèque N° {num}"
+            )
+            act_unpay.triggered.connect(lambda: self._annuler_reglement_cheque(cheque_id, num))
             menu.addSeparator()
 
         act_edit = menu.addAction("✏️  Modifier la traite" if is_traite else "✏️  Modifier le chèque")
@@ -1243,6 +1329,75 @@ class DetailDialog(QDialog):
                         pass
         except Exception as e:
             QMessageBox.critical(self, "Erreur Impression", f"Impossible de générer ou d'imprimer la quittance :\n{e}")
+
+    def _export_courrier_papillon(self):
+        from PySide6.QtWidgets import QFileDialog
+        dos = dao.get_dossier(self._did)
+        num = (dos.get("numero_dossier") if dos else str(self._did)) or str(self._did)
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Enregistrer le courrier de régularisation",
+            f"Regularisation_Papillon_{num}.pdf", "Fichiers PDF (*.pdf)"
+        )
+        if not path:
+            return
+        try:
+            from reports.pdf_generator import courrier_regularisation_papillon
+            courrier_regularisation_papillon(self._did, path)
+            QMessageBox.information(self, "PDF généré", f"✅ Courrier de régularisation enregistré :\n{path}")
+        except Exception as e:
+            QMessageBox.critical(self, "Erreur PDF", str(e))
+
+    def _open_relance_whatsapp_menu(self):
+        from PySide6.QtWidgets import QMenu, QApplication
+        from PySide6.QtGui import QDesktopServices
+        from PySide6.QtCore import QUrl
+        from urllib.parse import quote
+
+        def _send(lang: str, mode: str):
+            try:
+                phone, msg = dao.build_relance_message(self._did, lang=lang)
+            except Exception as e:
+                QMessageBox.warning(self, "Relance", str(e))
+                return
+            if mode == "copy":
+                cb = QApplication.clipboard()
+                if cb is not None:
+                    cb.setText(msg)
+                QMessageBox.information(
+                    self, "Message copié",
+                    f"✅ Message ({lang.upper()}) copié dans le presse-papiers :\n\n{msg}"
+                )
+            else:
+                if not phone:
+                    QMessageBox.warning(self, "Téléphone manquant", "Aucun numéro de téléphone enregistré pour ce débiteur.")
+                    return
+                url = f"https://wa.me/{phone}?text={quote(msg)}"
+                QDesktopServices.openUrl(QUrl(url))
+
+        menu = QMenu(self)
+        menu.addAction("💬 Ouvrir WhatsApp (Français)", lambda: _send("fr", "wa"))
+        menu.addAction("💬 Ouvrir WhatsApp (العربية)", lambda: _send("ar", "wa"))
+        menu.addSeparator()
+        menu.addAction("📋 Copier SMS / Message (Français)", lambda: _send("fr", "copy"))
+        menu.addAction("📋 Copier SMS / Message (العربية)", lambda: _send("ar", "copy"))
+        menu.exec(self._btn_wa.mapToGlobal(self._btn_wa.rect().bottomLeft()))
+
+    def _annuler_reglement_cheque(self, cheque_id: int, num: str):
+        ret = QMessageBox.question(
+            self, "Annuler le règlement",
+            f"Remettre le titre N° {num} en statut impayé ?\n"
+            "Le paiement associé sera automatiquement ajusté (ou supprimé s'il ne concernait que ce titre).",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ret != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            dao.annuler_reglement_cheque(cheque_id)
+            QMessageBox.information(self, "Succès", f"Le règlement du titre N° {num} a été annulé.")
+            self._load()
+            self._refresh_parent()
+        except Exception as e:
+            QMessageBox.critical(self, "Erreur", f"Impossible d'annuler le règlement :\n{e}")
 
     def _delete_paiement(self, pay_id: int, action_id: int):
         confirm = QMessageBox.question(

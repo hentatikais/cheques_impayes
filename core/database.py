@@ -545,12 +545,12 @@ SELECT
     SUM(CASE WHEN c.statut_cheque='regle' THEN 1 ELSE 0 END) AS nb_regle,
     SUM(CASE WHEN c.statut_cheque='irrecouvrables' THEN 1 ELSE 0 END) AS nb_irrecouvrable,
     ROUND(SUM(CASE WHEN c.statut_cheque NOT IN('regle','irrecouvrables')
-              THEN c.montant - COALESCE(c.montant_rembourse, 0) ELSE 0 END),3)                        AS encours,
+              THEN MAX(0, c.montant - COALESCE(c.montant_rembourse, 0) - COALESCE(c.remise_principal, 0)) ELSE 0 END),3) AS encours,
     ROUND(SUM(CASE WHEN (d.statut='recouvrement' OR c.is_src=1) AND c.statut_cheque NOT IN('regle','irrecouvrables')
-              THEN c.montant - COALESCE(c.montant_rembourse, 0) ELSE 0 END),3)                        AS en_recouvrement,
+              THEN MAX(0, c.montant - COALESCE(c.montant_rembourse, 0) - COALESCE(c.remise_principal, 0)) ELSE 0 END),3) AS en_recouvrement,
     SUM(CASE WHEN (d.statut='recouvrement' OR c.is_src=1) AND c.statut_cheque NOT IN ('regle','irrecouvrables') THEN 1 ELSE 0 END) AS nb_recouvrement_cheques,
     ROUND(SUM(CASE WHEN (d.statut!='recouvrement' AND c.is_src=0) AND c.statut_cheque NOT IN('regle','irrecouvrables')
-              THEN c.montant - COALESCE(c.montant_rembourse, 0) ELSE 0 END),3)                        AS encours_interne,
+              THEN MAX(0, c.montant - COALESCE(c.montant_rembourse, 0) - COALESCE(c.remise_principal, 0)) ELSE 0 END),3) AS encours_interne,
     SUM(CASE WHEN (d.statut!='recouvrement' AND c.is_src=0) AND c.statut_cheque NOT IN ('regle','irrecouvrables') THEN 1 ELSE 0 END) AS nb_encours_interne,
     ROUND(SUM(CASE WHEN c.statut_cheque NOT IN('regle','irrecouvrables')
               THEN MAX(0, c.montant - COALESCE(c.montant_rembourse, 0) - COALESCE(c.remise_principal, 0))
@@ -577,10 +577,9 @@ SELECT
                    + CAST(COALESCE((SELECT valeur FROM parametres WHERE cle='frais_bancaires_defaut'), '10.0') AS REAL)
                    + COALESCE(c.frais_protet, 0)
               ELSE 0 END),3)                                                                          AS total_creance,
-    ROUND(SUM(CASE WHEN c.statut_cheque='regle'
-              THEN c.montant ELSE 0 END),3)                        AS regle_montant,
+    ROUND(SUM(COALESCE(c.montant_rembourse, 0)),3)                  AS regle_montant,
     ROUND(SUM(CASE WHEN c.statut_cheque='irrecouvrables'
-              THEN c.montant ELSE 0 END),3)                        AS irr_montant,
+              THEN MAX(0, c.montant - COALESCE(c.montant_rembourse, 0) - COALESCE(c.remise_principal, 0)) ELSE 0 END),3) AS irr_montant,
     (SELECT ROUND(SUM(montant_verse),3) FROM paiements WHERE (mode_paiement LIKE '%Espèce%' OR mode_paiement LIKE '%Chèque%') AND is_remis_caisse = 0) AS total_a_remettre
 FROM dossiers d
 LEFT JOIN cheques c ON c.dossier_id=d.id;

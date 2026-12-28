@@ -20,8 +20,7 @@ from datetime import date
 
 BANQUES = ["STB","BNA","BIAT","Attijari Bank","UIB","BT","Amen Bank","ABC","ATB",
            "BH Bank","QNB Tunisie","Zitouna Bank","Al Baraka","BTL","UBCI","CIB","Wifak Bank","BTK Bank","Chèques Postaux","BTE","TSB","BFT","TQB","BTS","Autre"]
-MOTIFS  = ["ABSENCE DE PROVISION","PROVISION INSUFFISANTE","COMPTE CLÔTURÉ",
-           "SIGNATURE NON CONFORME","CHÈQUE BARRÉ / IRRÉGULIER","OPPOSITION DU TIREUR"]
+MOTIFS  = list(dao.MOTIFS_REJET)
 PREFIXES= ["CI","SRC","IRR","CLOT","GLOB","JUD","AMI","ARC"]
 GOUVERNORATS = ["Tunis","Ariana","Ben Arous","Manouba","Nabeul","Zaghouan","Bizerte",
     "Béja","Jendouba","Kef","Siliana","Sousse","Monastir","Mahdia","Sfax",
@@ -190,6 +189,9 @@ class DossierDialog(QDialog):
         self._chq_tr_opts_w = QWidget()
         self._chq_tr_opts_w.setLayout(tr_opts_row)
         self._chq_motif  = QComboBox(); self._chq_motif.addItems(MOTIFS); self._chq_motif.setFixedHeight(32)
+        self._lbl_chq_rejet_doc = QLabel("")
+        self._lbl_chq_rejet_doc.setWordWrap(True)
+        self._lbl_chq_rejet_doc.setStyleSheet("font-size:8.5pt; padding:4px 8px; border-radius:5px;")
         self._chq_societe = QComboBox(); self._chq_societe.setFixedHeight(32)
         self._btn_edit_soc = SecondaryButton("✏️ Modifier")
         self._btn_edit_soc.setFixedHeight(32)
@@ -244,10 +246,12 @@ class DossierDialog(QDialog):
         cf.addRow("Options traite", self._chq_tr_opts_w)
         cf.addRow("Société (certificat)", soc_w)
         cf.addRow("Motif refus", self._chq_motif)
+        cf.addRow("", self._lbl_chq_rejet_doc)
         cf.addRow("", self._chq_attest)
         cf.addRow("Certificat paie.", chq_cert_w)
         cf.addRow("N° BC", self._chq_bc)
         self._chq_type.currentIndexChanged.connect(lambda _i=0: self._on_chq_type_changed())
+        self._chq_motif.currentTextChanged.connect(lambda _t="": self._update_chq_motif_doc())
         self._on_chq_type_changed()
 
         self._btn_add_chq = PrimaryButton("+ Ajouter ce chèque")
@@ -405,8 +409,32 @@ class DossierDialog(QDialog):
         self._chq_form.setRowVisible(self._chq_echeance, is_tr)
         self._chq_form.setRowVisible(self._chq_tr_opts_w, is_tr)
         self._chq_form.setRowVisible(self._chq_attest, not is_tr)
+        self._chq_form.setRowVisible(self._lbl_chq_rejet_doc, not is_tr)
+        if not is_tr:
+            self._update_chq_motif_doc()
         if self._editing_idx < 0 and hasattr(self, "_btn_add_chq"):
             self._btn_add_chq.setText("+ Ajouter cette traite" if is_tr else "+ Ajouter ce chèque")
+
+    def _update_chq_motif_doc(self):
+        if self._current_chq_type() == "traite":
+            return
+        info = dao.classify_motif_rejet(self._chq_motif.currentText())
+        self._chq_attest.setText(info["checkbox_label"])
+        if info["doc_type"] == "cnp":
+            self._lbl_chq_rejet_doc.setText(f"📄 Pièce bancaire : {info['detail']}")
+            self._lbl_chq_rejet_doc.setStyleSheet(
+                f"background:{info['bg']}; color:{info['fg']}; font-size:8.5pt; padding:4px 8px; border-radius:5px; font-weight:600;"
+            )
+            self._chq_form.setRowVisible(self._lbl_chq_rejet_doc, True)
+        elif info["doc_type"] == "papillon":
+            self._lbl_chq_rejet_doc.setText(f"📎 Pièce bancaire : {info['detail']}")
+            self._lbl_chq_rejet_doc.setStyleSheet(
+                f"background:{info['bg']}; color:{info['fg']}; font-size:8.5pt; padding:4px 8px; border-radius:5px; font-weight:600;"
+            )
+            self._chq_form.setRowVisible(self._lbl_chq_rejet_doc, True)
+        else:
+            self._lbl_chq_rejet_doc.setText("")
+            self._chq_form.setRowVisible(self._lbl_chq_rejet_doc, False)
 
     def _add_chq_temp(self):
         if self._chq_mt.value() == 0:
@@ -434,6 +462,35 @@ class DossierDialog(QDialog):
         ech_str = self._chq_echeance.date().toString("yyyy-MM-dd") if is_tr else ""
         num_norm = dao.normalize_numero_cheque(self._chq_num.text(), type_effet=t_eff)
         self._chq_num.setText(num_norm)
+        banque_val = resolve_combobox_text(self._chq_banque)
+        if num_norm:
+            same_local = [
+                i for i, c in enumerate(self._cheques_temp)
+                if i != self._editing_idx
+                and c.get("ncheque") == num_norm
+                and (c.get("banque") or "").strip().lower() == banque_val.strip().lower()
+            ]
+            dups = dao.find_duplicate_cheque(num_norm, banque_val, type_effet=t_eff)
+            if same_local or dups:
+                parts = []
+                if same_local:
+                    parts.append("• Déjà présent dans la liste de ce nouveau dossier.")
+                for d in dups:
+                    parts.append(
+                        f"• Dossier {d['numero_dossier']} ({d['raison_sociale']}) — "
+                        f"{d['banque']} · {fmt_money(d['montant'])} · {d['statut_cheque']}"
+                    )
+                rep = QMessageBox.warning(
+                    self,
+                    "Doublon détecté",
+                    f"Le titre N° {num_norm} ({banque_val or 'banque non précisée'}) existe déjà :\n\n"
+                    + "\n".join(parts)
+                    + "\n\nVoulez-vous quand même l'ajouter ?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if rep != QMessageBox.StandardButton.Yes:
+                    return
         chq = {
             "type_effet": t_eff,
             "numero": num_norm,

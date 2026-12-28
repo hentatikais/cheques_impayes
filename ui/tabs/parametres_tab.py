@@ -436,11 +436,35 @@ class SauvegardeTab(QWidget):
         body.addWidget(btn_restore)
 
         lay.addWidget(card)
+
+        # ── Carte Audit de cohérence & Maintenance ───────────────────────
+        card_audit = CardWithTitle("🔍 Audit de cohérence & Maintenance des données")
+        ab = card_audit.body()
+        a_btns = QHBoxLayout()
+        btn_audit = PrimaryButton("🔍 Lancer l'audit de cohérence")
+        btn_fix = SecondaryButton("🔧 Réparer statuts incohérents")
+        btn_norm = SecondaryButton("🧹 Normaliser anciens motifs Excel")
+        a_btns.addWidget(btn_audit)
+        a_btns.addWidget(btn_fix)
+        a_btns.addWidget(btn_norm)
+        a_btns.addStretch()
+        ab.addLayout(a_btns)
+
+        self._lbl_audit_res = QLabel("Cliquez sur « Lancer l'audit de cohérence » pour vérifier l'intégrité de la base.")
+        self._lbl_audit_res.setWordWrap(True)
+        self._lbl_audit_res.setStyleSheet(
+            "background:#F8F9FA; border:1px solid #E5E7EB; border-radius:6px; padding:10px; color:#333; font-size:9pt;"
+        )
+        ab.addWidget(self._lbl_audit_res)
+        lay.addWidget(card_audit)
         lay.addStretch()
 
         btn_now.clicked.connect(self._backup_now)
         btn_fts.clicked.connect(self._rebuild_fts)
         btn_restore.clicked.connect(self._restore)
+        btn_audit.clicked.connect(self._run_audit)
+        btn_fix.clicked.connect(self._fix_inconsistencies)
+        btn_norm.clicked.connect(self._normalize_motifs)
         self._load_list()
 
     def _load_list(self):
@@ -486,6 +510,77 @@ class SauvegardeTab(QWidget):
                     "✅ Base restaurée. Relancez l'application.")
             except Exception as e:
                 QMessageBox.critical(self, "Erreur", str(e))
+
+    def _run_audit(self):
+        try:
+            a = dao.run_db_audit()
+            ok_str = "✅ OK" if a["integrity_ok"] else f"⚠️ {a['integrity']}"
+            lines = [
+                f"<b>Intégrité SQLite :</b> {ok_str} &nbsp;·&nbsp; <b>Clés étrangères :</b> {a['fk_violations']} violation(s)",
+                f"<b>Dossiers réglés avec chèques impayés :</b> {len(a['dos_regle_avec_imp'])}",
+                f"<b>Dossiers actifs sans chèque impayé :</b> {len(a['dos_actifs_sans_imp'])}",
+                f"<b>Écarts paiements vs chèques remboursés :</b> {len(a['ecarts_paiements'])}",
+                f"<b>Couples (N° chèque, Banque) en doublon :</b> {a['nb_doublons']}",
+                f"<b>Anciens motifs Excel non standards :</b> {a['nb_legacy_motifs']} chèque(s)",
+            ]
+            self._lbl_audit_res.setText("<br>".join(lines))
+        except Exception as e:
+            QMessageBox.critical(self, "Erreur Audit", str(e))
+
+    def _fix_inconsistencies(self):
+        try:
+            a = dao.run_db_audit()
+            nb = len(a["dos_regle_avec_imp"]) + len(a["dos_actifs_sans_imp"])
+            if nb == 0:
+                QMessageBox.information(self, "Audit", "✅ Aucune incohérence de statut détectée.")
+                self._run_audit()
+                return
+            rep = QMessageBox.question(
+                self, "Réparer les statuts",
+                f"{nb} dossier(s) présentent un statut incohérent avec leurs chèques.\n"
+                "Une sauvegarde automatique sera créée avant la correction. Continuer ?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if rep != QMessageBox.StandardButton.Yes:
+                return
+            from core.database import backup
+            backup("pre_audit_fix")
+            res = dao.fix_db_inconsistencies()
+            self._load_list()
+            self._run_audit()
+            QMessageBox.information(
+                self, "Réparation terminée",
+                f"✅ {res['fixed_to_regle']} dossier(s) passés en réglé, "
+                f"{res['fixed_to_impaye']} dossier(s) repassés en impayé.",
+            )
+        except Exception as e:
+            QMessageBox.critical(self, "Erreur", str(e))
+
+    def _normalize_motifs(self):
+        try:
+            prev = dao.preview_legacy_motifs()
+            total = sum(x["count"] for x in prev)
+            if total == 0:
+                QMessageBox.information(self, "Motifs", "✅ Tous les motifs de refus sont déjà normalisés.")
+                return
+            sample = "\n".join(f"• {x['motif']} ({x['count']})" for x in prev[:8])
+            rep = QMessageBox.question(
+                self, "Normaliser les anciens motifs",
+                f"{total} chèque(s) portent d'anciens libellés Excel non standards :\n\n{sample}\n\n"
+                "Ces libellés seront transférés dans le champ Notes (sans perte d'information) "
+                "et une sauvegarde automatique sera créée avant l'opération. Continuer ?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if rep != QMessageBox.StandardButton.Yes:
+                return
+            from core.database import backup
+            backup("pre_norm_motifs")
+            n = dao.normalize_legacy_motifs()
+            self._load_list()
+            self._run_audit()
+            QMessageBox.information(self, "Normalisation terminée", f"✅ {n} chèque(s) normalisé(s).")
+        except Exception as e:
+            QMessageBox.critical(self, "Erreur", str(e))
 
 
 class AttestationHeaderTab(QWidget):
@@ -679,7 +774,7 @@ class AuditLogTab(QWidget):
 
         self._cmb_act = QComboBox()
         self._cmb_act.addItem("Toutes les actions", None)
-        for act in ("PAIEMENT_AJOUT", "PAIEMENT_SUPPR", "REMISE_CAISSE", "CHEQUE_MODIF", "CERTIFICAT_DELIVRE", "TRAITE_PROCEDURE", "CHEQUE_SUPPR", "DOSSIER_SUPPR"):
+        for act in ("PAIEMENT_AJOUT", "PAIEMENT_SUPPR", "REMISE_CAISSE", "CHEQUE_MODIF", "CERTIFICAT_DELIVRE", "TRAITE_PROCEDURE", "CHEQUE_SUPPR", "DOSSIER_SUPPR", "AUDIT_CORRECTION"):
             self._cmb_act.addItem(act, act)
         self._cmb_act.currentIndexChanged.connect(self.refresh)
         bar.addWidget(self._cmb_act)

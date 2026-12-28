@@ -1683,6 +1683,162 @@ def quittance_paiement(paiement_id: int, output_path: str):
     doc.build(story)
 
 
+def courrier_regularisation_papillon(dossier_id: int, output_path: str):
+    """Courrier de demande de régularisation / remplacement pour chèque(s) rejeté(s)
+    par Papillon de rejet (vice de forme / irrégularité matérielle — art. 410 bis C.com).
+    """
+    dos = dao.get_dossier(dossier_id)
+    if not dos:
+        raise ValueError("Dossier introuvable.")
+    all_chqs = dao.list_cheques(dossier_id)
+    pap_chqs = [
+        c for c in all_chqs
+        if c.get("statut_cheque") not in ("regle", "irrecouvrables")
+        and dao.classify_motif_rejet(c.get("motif_refus"))["doc_type"] == "papillon"
+    ]
+    if not pap_chqs:
+        pap_chqs = [c for c in all_chqs if c.get("statut_cheque") not in ("regle", "irrecouvrables")]
+    if not pap_chqs:
+        raise ValueError("Aucun chèque impayé à régulariser dans ce dossier.")
+
+    soc = dao.get_param("raison_sociale_societe", "Société") or "Société"
+    mf = dao.get_param("matricule_fiscal", "") or ""
+    styles = _base_styles()
+    style_right = ParagraphStyle("RightPap", parent=styles["Body"], alignment=TA_RIGHT)
+
+    doc = SimpleDocTemplate(
+        output_path, pagesize=A4,
+        leftMargin=2*cm, rightMargin=2*cm, topMargin=1.8*cm, bottomMargin=2*cm,
+    )
+    story: list[Flowable] = []
+    story.append(_header_table(soc, mf))
+    story.append(Spacer(1, 0.4*cm))
+    story.append(Paragraph(f"Tunis, le {date.today().strftime('%d/%m/%Y')}", style_right))
+    story.append(Spacer(1, 0.4*cm))
+
+    story.append(Paragraph("AVIS DE RÉGULARISATION — PAPILLON DE REJET (VICE DE FORME)", styles["TitleMain"]))
+    story.append(Spacer(1, 0.3*cm))
+
+    dest_lines = [
+        f"<b>À l'attention de :</b> {dos.get('raison_sociale', '')}",
+        f"<b>Dossier N° :</b> {dos.get('numero_dossier', '')}",
+    ]
+    if dos.get("adresse"):
+        dest_lines.append(f"<b>Adresse :</b> {dos['adresse']}")
+    if dos.get("telephone"):
+        dest_lines.append(f"<b>Téléphone :</b> {dos['telephone']}")
+    story.append(Paragraph("<br/>".join(dest_lines), styles["Body"]))
+    story.append(Spacer(1, 0.5*cm))
+
+    story.append(Paragraph(
+        "Madame, Monsieur,<br/><br/>"
+        "Nous vous informons que le(s) chèque(s) ci-dessous, émis à notre ordre, nous a/ont été "
+        "retourné(s) par la banque accompagné(s) d'un <b>papillon de rejet pour vice de forme / irrégularité matérielle</b> "
+        "(art. 410 bis du Code de commerce tunisien) :",
+        styles["Body"],
+    ))
+    story.append(Spacer(1, 0.4*cm))
+
+    data = [["N° Chèque", "Banque", "Date", "Montant", "Motif du papillon"]]
+    total = 0.0
+    for c in pap_chqs:
+        mt = float(c.get("montant") or 0)
+        total += mt
+        data.append([
+            c.get("numero_cheque") or "",
+            c.get("banque") or "",
+            fmt_dt(c.get("date_cheque")),
+            fmt_money(mt),
+            c.get("motif_refus") or "Vice de forme",
+        ])
+    data.append(["TOTAL", "", "", fmt_money(total), ""])
+    t = Table(data, colWidths=[3.0*cm, 3.3*cm, 2.5*cm, 3.0*cm, 5.2*cm])
+    t.setStyle(_table_style_default(colors.HexColor("#534AB7")))
+    story.append(t)
+    story.append(Spacer(1, 0.5*cm))
+
+    story.append(Paragraph(
+        "Conformément aux usages bancaires et à l'article 410 bis du Code de commerce, lorsque la provision "
+        "est disponible, la banque réserve le montant correspondant jusqu'à régularisation.<br/><br/>"
+        "Nous vous prions de bien vouloir vous présenter auprès de nos services dans un délai de <b>cinq (5) jours ouvrables</b> "
+        "afin de <b>régulariser la forme du/des titre(s) ou procéder à son/leur remplacement</b> (par un nouveau chèque régulier, "
+        "virement bancaire ou règlement en espèces contre restitution du titre initial).<br/><br/>"
+        "À défaut de régularisation dans ce délai, nous nous verrons contraints d'engager les démarches de recouvrement appropriées.",
+        styles["Body"],
+    ))
+    story.append(Spacer(1, 0.9*cm))
+    story.append(Paragraph(f"<b>Direction Recouvrement — {soc}</b>", style_right))
+    story.append(Spacer(1, 1.0*cm))
+    story.append(HRFlowable(width="100%", thickness=0.5, color=GRAY_L))
+    story.append(Paragraph(
+        "Document généré automatiquement — Avis de régularisation pour vice de forme (Papillon de rejet).",
+        styles["Legal"],
+    ))
+    doc.build(story)
+
+
+def bordereau_remise_caisse(remise_id: int, output_path: str):
+    """Génère le bordereau PDF officiel d'une remise en caisse validée."""
+    rem = dao.get_remise_caisse_detail(remise_id)
+    if not rem:
+        raise ValueError(f"Remise en caisse #{remise_id} introuvable.")
+
+    soc = dao.get_param("raison_sociale_societe", "Société") or "Société"
+    mf = dao.get_param("matricule_fiscal", "") or ""
+    styles = _base_styles()
+
+    doc = SimpleDocTemplate(
+        output_path, pagesize=A4,
+        leftMargin=1.8*cm, rightMargin=1.8*cm, topMargin=1.8*cm, bottomMargin=2*cm,
+    )
+    story: list[Flowable] = []
+    story.append(_header_table(soc, mf))
+    story.append(Spacer(1, 0.3*cm))
+    story.append(Paragraph(f"BORDEREAU DE REMISE EN CAISSE N° RC-{rem['id']:04d}", styles["TitleMain"]))
+    story.append(Spacer(1, 0.3*cm))
+
+    info = Table([
+        [
+            Paragraph(f"<b>Agent :</b> {rem.get('agent_nom') or '—'}", styles["Body"]),
+            Paragraph(f"<b>Date remise :</b> {fmt_dt(rem.get('date_remise'))}", styles["Body"]),
+            Paragraph(f"<b>Nb paiements :</b> {rem.get('nb_paiements', 0)}", styles["Body"]),
+        ]
+    ], colWidths=[6.2*cm, 5.6*cm, 5.6*cm])
+    info.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), GREEN_L),
+        ("GRID", (0, 0), (-1, -1), 0.5, GREEN),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+    ]))
+    story.append(info)
+    story.append(Spacer(1, 0.5*cm))
+
+    data = [["#", "Date", "Dossier", "Débiteur", "Mode", "Montant"]]
+    for idx, p in enumerate(rem.get("paiements", []), 1):
+        data.append([
+            str(idx),
+            fmt_dt(p.get("date_paiement")),
+            p.get("numero_dossier") or "",
+            p.get("raison_sociale") or "",
+            p.get("mode_paiement") or "",
+            fmt_money(p.get("montant_verse") or 0),
+        ])
+    data.append(["", "", "", "", "TOTAL REMIS", fmt_money(rem.get("montant_total") or 0)])
+    t = Table(data, colWidths=[1.0*cm, 2.3*cm, 2.8*cm, 5.5*cm, 2.8*cm, 3.0*cm])
+    t.setStyle(_table_style_default(GREEN))
+    story.append(t)
+    story.append(Spacer(1, 1.0*cm))
+
+    sig = Table([[
+        Paragraph("<b>Signature de l'Agent remettant</b>", styles["Body"]),
+        Paragraph("<b>Visa Caisse / Direction</b>", styles["Body"]),
+    ]], colWidths=[8.7*cm, 8.7*cm])
+    sig.setStyle(TableStyle([("ALIGN", (0, 0), (-1, -1), "CENTER")]))
+    story.append(sig)
+    doc.build(story)
+
+
 
 
 

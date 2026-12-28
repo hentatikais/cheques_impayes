@@ -193,6 +193,9 @@ class MainWindow(QMainWindow):
         dash = self._tabs.get("dashboard")
         if isinstance(dash, DashboardTab):
             dash.open_cheques_filter.connect(self._open_cheques_filtered)
+            dash.open_dossiers_filter.connect(self._open_dossiers_filtered)
+            dash.open_cheques_rejet_filter.connect(self._open_cheques_rejet_filtered)
+            dash.open_dossier_id.connect(self._open_dossier_detail)
 
         # Refresh auto toutes les 5 min
         self._timer = QTimer(self)
@@ -232,6 +235,10 @@ class MainWindow(QMainWindow):
         a = m_fichier.addAction("🏠  &Tableau de bord")
         a.setShortcut(QKeySequence("Ctrl+D"))
         a.triggered.connect(lambda: self._go("dashboard"))
+
+        a = m_fichier.addAction("🔍  &Recherche rapide (dossier / chèque / débiteur)")
+        a.setShortcut(QKeySequence("Ctrl+K"))
+        a.triggered.connect(self._open_quick_search)
 
         m_fichier.addSeparator()
 
@@ -433,6 +440,87 @@ class MainWindow(QMainWindow):
         if isinstance(tab, ChequesTab):
             tab.apply_quick_filter(type_effet=type_effet, statut=statut)
 
+    def _open_cheques_rejet_filtered(self, rejet_type: str):
+        self._go("cheques")
+        tab = self._tabs.get("cheques")
+        if isinstance(tab, ChequesTab):
+            tab.apply_quick_filter(type_effet="cheque", statut="impaye", rejet_type=rejet_type)
+
+    def _open_dossiers_filtered(self, statut: str):
+        self._go("dossiers")
+        tab = self._tabs.get("dossiers")
+        if isinstance(tab, DossiersTab):
+            tab.apply_statut_filter(statut)
+
+    def _open_dossier_detail(self, dossier_id: int):
+        from ui.dialogs.detail_dialog import DetailDialog
+        dlg = DetailDialog(dossier_id, self)
+        dlg.exec()
+        self._auto_refresh()
+
+    def _open_quick_search(self):
+        from PySide6.QtWidgets import QDialog, QLineEdit, QListWidget, QListWidgetItem
+        from ui.widgets import fmt_money
+        import core.dao as dao
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("🔍 Recherche globale rapide (Ctrl+K)")
+        dlg.setMinimumSize(620, 420)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        inp = QLineEdit()
+        inp.setPlaceholderText("Tapez un nom de débiteur, N° dossier, téléphone ou N° chèque…")
+        inp.setFixedHeight(36)
+        inp.setStyleSheet(
+            "QLineEdit{border:2px solid #0F6E56;border-radius:8px;padding:0 12px;font-size:10.5pt;background:white;}"
+        )
+        lay.addWidget(inp)
+
+        lst = QListWidget()
+        lst.setStyleSheet(
+            "QListWidget{border:1px solid #DDD;border-radius:6px;font-size:9.5pt;background:white;}"
+            "QListWidget::item{padding:8px 10px;border-bottom:1px solid #F0F0F0;}"
+            "QListWidget::item:selected{background:#E1F5EE;color:#0F6E56;}"
+        )
+        lay.addWidget(lst, 1)
+
+        hint = QLabel("Entrée ou double-clic pour ouvrir la fiche dossier · Échap pour fermer")
+        hint.setStyleSheet("color:#888;font-size:8.5pt;")
+        lay.addWidget(hint)
+
+        def _do_search(txt: str):
+            lst.clear()
+            if len(txt.strip()) < 2:
+                return
+            for r in dao.global_quick_search(txt, limit=30):
+                chq_m = f" · Chèque(s): {r['matched_cheques']}" if r.get("matched_cheques") else ""
+                label = (
+                    f"{r['numero_dossier']}  —  {r['raison_sociale']}  "
+                    f"[{r['statut']}]  ·  {fmt_money(r.get('montant_total') or 0)} ({r.get('nb_cheques', 0)} chq){chq_m}"
+                )
+                it = QListWidgetItem(label)
+                it.setData(Qt.ItemDataRole.UserRole, int(r["dossier_id"]))
+                lst.addItem(it)
+            if lst.count() > 0:
+                lst.setCurrentRow(0)
+
+        def _open_selected():
+            it = lst.currentItem()
+            if not it:
+                return
+            did = it.data(Qt.ItemDataRole.UserRole)
+            if did:
+                dlg.accept()
+                self._open_dossier_detail(int(did))
+
+        inp.textChanged.connect(_do_search)
+        inp.returnPressed.connect(_open_selected)
+        lst.itemDoubleClicked.connect(lambda _it: _open_selected())
+        inp.setFocus()
+        dlg.exec()
+
     def _switch_tab(self, key: str):
         w = self._tabs.get(key)
         if w:
@@ -575,21 +663,106 @@ class MainWindow(QMainWindow):
 
     # ── Actions Aide ─────────────────────────────────────────────────────────
     def _guide(self):
-        QMessageBox.information(self, "Guide des procédures légales",
-            "📋  PROCÉDURES LÉGALES — CHÈQUES IMPAYÉS (TUNISIE)\n\n"
-            "1. Délai de présentation à la banque : 20 jours calendaires (CC art. 410)\n"
-            "2. Recours cambiste du porteur : 1 an à compter du refus de paiement\n"
-            "3. Taux d'intérêt légal BCT en vigueur : 8 % / an\n"
-            "4. Chèque sans provision : art. 411 bis CP (sanction pénale)\n"
-            "5. Protêt faute de paiement : acte notarié / huissier dans les 20 jours\n"
-            "6. Procédure d'injonction de payer : Tribunal de 1ère instance\n\n"
-            "⚖️  Pour toute question juridique, consultez votre conseil juridique.")
+        from PySide6.QtWidgets import QDialog, QTabWidget, QTextBrowser
+        from ui.widgets import PrimaryButton
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("📖 Guide d'utilisation & Procédures légales (Tunisie)")
+        dlg.setMinimumSize(740, 540)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        tabs = QTabWidget()
+
+        def _make_browser(html: str) -> QTextBrowser:
+            tb = QTextBrowser()
+            tb.setOpenExternalLinks(False)
+            tb.setStyleSheet(
+                "QTextBrowser{background:white;border:1px solid #E5E7EB;border-radius:6px;"
+                "padding:12px;font-size:9.5pt;color:#1A1A2E;}"
+            )
+            tb.setHtml(html)
+            return tb
+
+        html_legal = """
+        <h3 style="color:#0F6E56;margin-top:0;">⚖️ Procédures légales — Chèques &amp; Traites (Tunisie)</h3>
+        <ul>
+          <li><b>Délai de présentation (chèque)</b> : 8 jours calendaires en Tunisie (art. 372 C.com).</li>
+          <li><b>Loi n° 2024-41 (entrée en vigueur le 02/02/2025)</b> :
+            <ul>
+              <li>Chèques <b>&le; 5 000 DT</b> : recours civil uniquement (dépénalisation).</li>
+              <li>Chèques <b>&gt; 5 000 DT</b> : régime pénal et conciliation possibles.</li>
+              <li>Plafond légal unitaire post-réforme : <b>30 000 DT</b>.</li>
+            </ul>
+          </li>
+          <li><b>Préavis de régularisation BCT (7 jours ouvrables)</b> : après présentation impayée pour défaut de provision, la banque accorde 7 jours ouvrables (lundi–vendredi). À l'expiration, le <b>CNP (ANR)</b> peut être réclamé à la banque (alerte automatique dans le Tableau de bord).</li>
+          <li><b>Prescriptions</b> :
+            <ul>
+              <li>Chèque non encore versé : <b>6 mois</b> cambiaire (art. 398 C.com).</li>
+              <li>Chèque rejeté : <b>3 ans</b> pénal (art. 5 CPP) / <b>15 ans</b> civil (art. 402 COC).</li>
+              <li>Traite / Lettre de change : <b>3 ans</b> si acceptée, <b>1 an</b> sinon (art. 335 C.com).</li>
+            </ul>
+          </li>
+          <li><b>Intérêts légaux</b> : calculés titre par titre au taux BCT configurable (8 %/an par défaut).</li>
+        </ul>
+        <p style="color:#666;font-size:8.5pt;"><i>Ces repères sont informatifs ; pour tout contentieux complexe, consultez votre conseil juridique.</i></p>
+        """
+
+        html_rejet = """
+        <h3 style="color:#A32D2D;margin-top:0;">📄 CNP (ANR) vs 📎 Papillon de rejet</h3>
+        <p>L'application distingue automatiquement la pièce bancaire générée selon le motif de refus :</p>
+        <h4 style="color:#A32D2D;">📄 CNP (ANR) — Certificat de Non-Paiement (art. 410 ter C.com / BCT)</h4>
+        <ul>
+          <li><b>Motifs concernés</b> : Absence de provision, Provision insuffisante, Provision indisponible, Compte clôturé, Opposition du tireur.</li>
+          <li><b>Effet</b> : acte officiel de poursuite (recouvrement civil/pénal, interdiction bancaire, ARP).</li>
+        </ul>
+        <h4 style="color:#534AB7;">📎 Papillon de rejet — Vice de forme (art. 410 bis C.com / SIBTEL)</h4>
+        <ul>
+          <li><b>Motifs concernés</b> : Signature non conforme, Absence de signature, Chèque barré/irrégulier, Surcharge/rature, Discordance chiffres/lettres, Endossement irrégulier, Mention manquante, Décès du tireur, Chèque prescrit, Valeur contrefaite.</li>
+          <li><b>Effet</b> : rejet technique/formel. Si le compte est provisionné, la banque réserve la provision jusqu'à régularisation. Utilisez le bouton <b>« 📎 Courrier Papillon (PDF) »</b> dans la fiche dossier pour demander le remplacement au tireur.</li>
+        </ul>
+        """
+
+        html_usage = """
+        <h3 style="color:#185FA5;margin-top:0;">💡 Mode d'emploi rapide &amp; Raccourcis</h3>
+        <ul>
+          <li><b>Recherche globale rapide (<code>Ctrl+K</code>)</b> : cherchez instantanément un débiteur, N° dossier, téléphone ou N° chèque depuis n'importe quel onglet.</li>
+          <li><b>Tableau de bord interactif</b> : cliquez sur une carte KPI ou sur <b>CNP (ANR) / Papillon</b> pour filtrer directement ; double-cliquez sur une relance ou une échéance pour ouvrir le dossier.</li>
+          <li><b>Annuler un règlement par erreur</b> : clic-droit sur un chèque réglé → <b>« ↩️ Annuler le règlement »</b> (ajuste automatiquement le paiement groupé et le statut du dossier), ou supprimez le règlement dans <i>Actions / Relances</i>.</li>
+          <li><b>Relances WhatsApp / SMS (FR &amp; AR)</b> : bouton <b>« 💬 WhatsApp »</b> dans la fiche dossier et dans l'onglet <i>Appels</i>.</li>
+          <li><b>Remises en caisse</b> : validez et consultez l'historique + réimprimez les bordereaux PDF depuis le Tableau de bord.</li>
+          <li><b>Audit &amp; maintenance</b> : <i>Paramètres → Sauvegarde</i> → lancez l'<b>Audit de cohérence</b> ou normalisez les anciens motifs Excel avec sauvegarde automatique.</li>
+        </ul>
+        <h4>⌨️ Raccourcis clavier</h4>
+        <ul>
+          <li><code>Ctrl+K</code> : Recherche globale rapide</li>
+          <li><code>Ctrl+D</code> : Tableau de bord</li>
+          <li><code>Ctrl+I</code> : Importer Excel / CSV</li>
+          <li><code>Ctrl+S</code> : Sauvegarder la base</li>
+          <li><code>Alt+←</code> / <code>Alt+→</code> : Dossier précédent / suivant dans la fiche détail</li>
+        </ul>
+        """
+
+        tabs.addTab(_make_browser(html_legal), "⚖️ Procédures légales")
+        tabs.addTab(_make_browser(html_rejet), "📄 CNP vs Papillon")
+        tabs.addTab(_make_browser(html_usage), "💡 Mode d'emploi & Raccourcis")
+        lay.addWidget(tabs, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        btn_ok = PrimaryButton("Fermer")
+        btn_ok.clicked.connect(dlg.accept)
+        btn_row.addWidget(btn_ok)
+        lay.addLayout(btn_row)
+        dlg.exec()
 
     def _a_propos(self):
+        from version import APP_VERSION
         QMessageBox.about(self, "À propos",
-            "Gestion des Chèques Impayés — Tunisie\n\n"
+            "Gestion des Chèques & Traites Impayés — Tunisie\n\n"
             f"Agent connecté : {session.get_agent()}\n"
-            "Version : 1.0\n"
-            "Base légale : Code de Commerce Tunisien (BCT 2024)\n\n"
+            f"Version : {APP_VERSION}\n"
+            "Base légale : Code de Commerce Tunisien · Loi n° 2024-41 · Circulaires BCT\n\n"
             "Développé avec PySide6 / SQLite")
 

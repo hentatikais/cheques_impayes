@@ -4,20 +4,25 @@ Application desktop Windows en **Python / PySide6** avec base **SQLite embarqué
 
 ## Fonctionnalités principales
 
-- **Gestion des dossiers & effets (1 dossier / N effets)** : prise en charge des **chèques impayés** et des **traites / lettres de change (كمبيالة)** avec numérotation, boîtes d'archive et suivi des emplacements physiques.
-- **Conformité légale tunisienne (Loi n° 2024-41 & Code de Commerce)** :
-  - Seuil pénal > 5 000 DT et plafond post-02/02/2025 pour les chèques.
-  - Calcul des intérêts légaux titre par titre (taux BCT configurable, 8 %/an par défaut).
-  - Suivi des délais de prescription (pénal 3 ans art. 5 CPP / civil 15 ans art. 402 COC ; traites acceptées / non acceptées art. 335 C.com), ARP et protêts.
+- **Gestion des dossiers & effets (1 dossier / N effets)** : prise en charge des **chèques impayés** et des **traites / lettres de change (كمبيالة)** avec numérotation, boîtes d'archive, suivi des emplacements physiques et **alerte anti-doublon** `(N° titre, Banque)` à la saisie.
+- **Conformité légale tunisienne (Loi n° 2024-41, Code de Commerce & BCT)** :
+  - Seuil pénal > 5 000 DT et plafond unitaire 30 000 DT post-02/02/2025 pour les chèques.
+  - Distinction automatique **CNP (ANR)** *(incidents de provision / opposition, art. 410 ter C.com)* vs **Papillon de rejet** *(vices de forme, art. 410 bis C.com)* avec filtres dédiés et **courrier PDF de régularisation Papillon**.
+  - Suivi du **préavis de régularisation BCT (7 jours ouvrables après présentation)** avec alerte proactive dès que le CNP peut être réclamé à la banque.
+  - Calcul des intérêts légaux titre par titre (taux BCT configurable, 8 %/an par défaut) et suivi des prescriptions (6 mois cambiaire / 3 ans pénal / 15 ans civil ; traites acceptées / non acceptées art. 335 C.com), ARP, protêts et injonctions de payer.
+- **Tableau de bord adaptatif & interactif** :
+  - Mise en page responsive (4 / 3 / 2 colonnes selon la largeur d'écran), cartes KPI et pastilles **CNP / Papillon** cliquables, double-clic direct sur les relances et échéances.
+  - Graphique d'évolution des **encaissements sur 6 mois** et export **Rapport mensuel (PDF)**.
+  - **Recherche globale rapide (`Ctrl+K`)** accessible depuis n'importe quel onglet.
 - **Attestations de paiement (FR / AR / Bilingue)** :
   - Gestion multi-sociétés émettrices (personne morale ou physique, gérant, CIN, en-têtes FR/AR et logo).
   - Sélection des chèques concernés, mode groupé ou **1 attestation séparée par chèque**, alerte multi-créditeurs, aperçu A4 et export PDF vectoriel.
-- **Recouvrement & Trésorerie** :
-  - Relances prioritaires avec scoring configurable.
+- **Recouvrement, Relances & Trésorerie** :
+  - Relances prioritaires avec scoring configurable et **relance WhatsApp / SMS pré-remplie (FR / AR)**.
   - Portefeuille SRC (remises, règlements, retours, bordereaux PDF).
-  - Échéanciers de paiement, encaissements, remises en caisse et **journal d'audit**.
+  - Échéanciers de paiement, encaissements, **annulation de règlement globale ou chèque par chèque**, **historique des remises en caisse + bordereau PDF**, **audit de cohérence intégré** et **journal d'audit**.
 - **Import / Export** :
-  - Import Excel (`.xlsx`) avec détection des fusions et trajectoires.
+  - Import Excel (`.xlsx`) avec détection des fusions, traites et trajectoires.
   - Export Excel (`.xlsx`) et CSV sécurisé des listes filtrées et du classement par société.
 
 ## Téléchargement & Installation (Windows)

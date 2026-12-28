@@ -19,10 +19,7 @@ BANQUES = [
     "BH Bank","QNB Tunisie","Zitouna Bank","Al Baraka","BTL","UBCI","CIB",
     "Wifak Bank","BTK Bank","Chèques Postaux","BTE","TSB","BFT","TQB","BTS","Autre",
 ]
-MOTIFS = [
-    "ABSENCE DE PROVISION","PROVISION INSUFFISANTE","COMPTE CLÔTURÉ",
-    "SIGNATURE NON CONFORME","CHÈQUE BARRÉ / IRRÉGULIER","OPPOSITION DU TIREUR",
-]
+MOTIFS = list(dao.MOTIFS_REJET)
 
 
 class ChequeDialog(QDialog):
@@ -108,9 +105,21 @@ class ChequeDialog(QDialog):
             self._date.setDate(QDate.currentDate())
 
         self._motif = QComboBox()
+        self._motif.setFixedHeight(32)
         self._motif.addItems(MOTIFS)
-        if self._edit.get("motif_refus") in MOTIFS:
-            self._motif.setCurrentText(self._edit["motif_refus"])
+        cur_motif = (self._edit.get("motif_refus") or "").strip()
+        if cur_motif:
+            if cur_motif.upper() in ("CNP", "ANR", "CNP (ANR)"):
+                self._motif.setCurrentText("ABSENCE DE PROVISION")
+            elif cur_motif in MOTIFS:
+                self._motif.setCurrentText(cur_motif)
+            else:
+                self._motif.insertItem(0, cur_motif)
+                self._motif.setCurrentIndex(0)
+
+        self._lbl_rejet_doc = QLabel("")
+        self._lbl_rejet_doc.setWordWrap(True)
+        self._lbl_rejet_doc.setStyleSheet("font-size:8.5pt; padding:4px 8px; border-radius:5px;")
 
         self._societe = QComboBox()
         self._societe.setFixedHeight(32)
@@ -302,6 +311,7 @@ class ChequeDialog(QDialog):
         form.addRow("Date / N° affaire",    self._inj_meta_w)
         form.addRow("Société (certificat)", soc_w)
         form.addRow("Motif refus",          self._motif)
+        form.addRow("",                     self._lbl_rejet_doc)
         form.addRow("",                     self._attest)
         form.addRow("",                     self._cert_paiement)
         form.addRow("Date / Réf. cert.",    cert_meta_w)
@@ -309,6 +319,7 @@ class ChequeDialog(QDialog):
         lay.addLayout(form)
 
         self._type_effet.currentIndexChanged.connect(lambda _i=0: self._on_type_changed())
+        self._motif.currentTextChanged.connect(lambda _t="": (self._update_motif_doc(), self._update_legal_badge()))
         self._montant.valueChanged.connect(lambda _v=0: self._update_legal_badge())
         self._date.dateChanged.connect(lambda _d=None: self._update_legal_badge())
         self._chk_pres.toggled.connect(lambda _b=False: self._update_legal_badge())
@@ -399,7 +410,7 @@ class ChequeDialog(QDialog):
             else "Certificat de paiement délivré (ce chèque)"
         )
         # Visibilité des champs chèque vs traite
-        for w in (self._pres_w, self._attest):
+        for w in (self._pres_w, self._attest, self._lbl_rejet_doc):
             self._form.setRowVisible(w, not is_tr)
         for w in (
             self._date_echeance, self._rib_tire, self._avaliseur,
@@ -407,7 +418,29 @@ class ChequeDialog(QDialog):
             self._frais_protet, self._inj_statut, self._inj_meta_w,
         ):
             self._form.setRowVisible(w, is_tr)
+        self._update_motif_doc()
         self._update_legal_badge()
+
+    def _update_motif_doc(self):
+        if self._current_type() == "traite":
+            return
+        info = dao.classify_motif_rejet(self._motif.currentText())
+        self._attest.setText(info["checkbox_label"])
+        if info["doc_type"] == "cnp":
+            self._lbl_rejet_doc.setText(f"📄 Pièce bancaire : {info['detail']}")
+            self._lbl_rejet_doc.setStyleSheet(
+                f"background:{info['bg']}; color:{info['fg']}; font-size:8.5pt; padding:4px 8px; border-radius:5px; font-weight:600;"
+            )
+            self._form.setRowVisible(self._lbl_rejet_doc, True)
+        elif info["doc_type"] == "papillon":
+            self._lbl_rejet_doc.setText(f"📎 Pièce bancaire : {info['detail']}")
+            self._lbl_rejet_doc.setStyleSheet(
+                f"background:{info['bg']}; color:{info['fg']}; font-size:8.5pt; padding:4px 8px; border-radius:5px; font-weight:600;"
+            )
+            self._form.setRowVisible(self._lbl_rejet_doc, True)
+        else:
+            self._lbl_rejet_doc.setText("")
+            self._form.setRowVisible(self._lbl_rejet_doc, False)
 
     def _update_legal_badge(self):
         t_eff = self._current_type()
@@ -417,6 +450,7 @@ class ChequeDialog(QDialog):
             "date_cheque": self._date.date().toString("yyyy-MM-dd"),
             "date_presentation": self._date_pres.date().toString("yyyy-MM-dd") if self._chk_pres.isChecked() else "",
             "attestation": 1 if self._attest.isChecked() else 0,
+            "motif_refus": self._motif.currentText(),
             "date_echeance": self._date_echeance.date().toString("yyyy-MM-dd"),
             "acceptee": 1 if self._acceptee.isChecked() else 0,
             "sans_protet": 1 if self._sans_protet.isChecked() else 0,
@@ -438,8 +472,14 @@ class ChequeDialog(QDialog):
         else:
             bg, fg = "#E1F5EE", "#0F6E56"
             icon = "📄"
+        extra_bct = ""
+        if info.get("bct_preavis_fin"):
+            if info.get("bct_cnp_pret"):
+                extra_bct = f"  ·  🏦 Préavis BCT (7 j ouvr.) expiré le {info['bct_preavis_fin']} : CNP à réclamer"
+            else:
+                extra_bct = f"  ·  ⏱️ Préavis BCT (7 j ouvr.) jusqu'au {info['bct_preavis_fin']}"
         self._lbl_legal.setText(
-            f"{icon} {info['regime_label']}  ·  Prescription : {info['prescription_restants']} j restants ({info['prescription_article']})"
+            f"{icon} {info['regime_label']}  ·  Prescription : {info['prescription_restants']} j restants ({info['prescription_article']}){extra_bct}"
         )
         self._lbl_legal.setStyleSheet(
             f"background:{bg}; color:{fg}; font-size:8.5pt; padding:5px 8px; border-radius:5px;"
@@ -471,6 +511,27 @@ class ChequeDialog(QDialog):
             cert_ref = self._cert_ref.text().strip() if cert_ok else ""
             num_norm = dao.normalize_numero_cheque(self._num.text(), type_effet=t_eff)
             self._num.setText(num_norm)
+            banque_val = resolve_combobox_text(self._banque)
+            if num_norm:
+                dups = dao.find_duplicate_cheque(
+                    num_norm, banque_val, exclude_id=self._edit.get("id"), type_effet=t_eff
+                )
+                if dups:
+                    lines = "\n".join(
+                        f"• Dossier {d['numero_dossier']} ({d['raison_sociale']}) — "
+                        f"{d['banque']} · {fmt_money(d['montant'])} · {d['statut_cheque']}"
+                        for d in dups
+                    )
+                    rep = QMessageBox.warning(
+                        self,
+                        "Doublon détecté",
+                        f"Le titre N° {num_norm} ({banque_val or 'banque non précisée'}) existe déjà :\n\n"
+                        f"{lines}\n\nVoulez-vous quand même l'enregistrer ?",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No,
+                    )
+                    if rep != QMessageBox.StandardButton.Yes:
+                        return
             if self._edit.get("id"):
                 dao.update_cheque(self._edit["id"], {
                     "type_effet":               t_eff,

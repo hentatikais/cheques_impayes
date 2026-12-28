@@ -7,9 +7,12 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QScrollArea, QFrame, QSizePolicy, QGridLayout
 )
-from PySide6.QtCore import Qt, QThread, Signal, QObject
+from PySide6.QtCore import Qt, QThread, Signal, QObject, QMargins
 from PySide6.QtGui import QFont, QColor, QPainter
-from PySide6.QtCharts import QChart, QChartView, QPieSeries
+from PySide6.QtCharts import (
+    QChart, QChartView, QPieSeries,
+    QBarSeries, QBarSet, QBarCategoryAxis, QValueAxis,
+)
 from ui.font_helper import sans as _F
 
 import core.dao as dao
@@ -42,6 +45,9 @@ class _Loader(QObject):
 
 class DashboardTab(QWidget):
     open_cheques_filter = Signal(str, str)
+    open_dossiers_filter = Signal(str)
+    open_cheques_rejet_filter = Signal(str)
+    open_dossier_id = Signal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -49,40 +55,47 @@ class DashboardTab(QWidget):
 
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setStyleSheet("background:#F5F6FA;")
 
         container = QWidget()
         scroll.setWidget(container)
+        self._scroll = scroll
 
         main = QVBoxLayout(self)
         main.setContentsMargins(0, 0, 0, 0)
         main.addWidget(scroll)
 
         self._lay = QVBoxLayout(container)
-        self._lay.setContentsMargins(24, 20, 24, 20)
-        self._lay.setSpacing(16)
+        self._lay.setContentsMargins(16, 12, 16, 14)
+        self._lay.setSpacing(10)
 
         # ── Titre ───────────────────────────────────────────────────────
         title_row = QHBoxLayout()
         t = QLabel("Tableau de bord")
-        t.setFont(_F(18,True))
+        t.setFont(_F(16,True))
         t.setStyleSheet("color:#1A1A2E;")
         title_row.addWidget(t)
         title_row.addStretch()
+        btn_rapport = SecondaryButton("📊 Rapport mensuel (PDF)")
+        btn_rapport.clicked.connect(self._export_rapport_mensuel)
+        title_row.addWidget(btn_rapport)
         btn_refresh = SecondaryButton("↻ Actualiser")
         btn_refresh.clicked.connect(self.refresh)
         title_row.addWidget(btn_refresh)
         self._lay.addLayout(title_row)
 
-        # ── Top Row : KPIs + Répartition ────────────────────────────────
-        top_row = QHBoxLayout()
-        top_row.setSpacing(16)
+        # ── Top Row : KPIs + Répartition (adaptatif à la largeur d'écran) ─
+        self._top_box = QWidget()
+        self._top_grid = QGridLayout(self._top_box)
+        self._top_grid.setContentsMargins(0, 0, 0, 0)
+        self._top_grid.setSpacing(10)
 
-        kpi_widget = QWidget()
-        kpi_grid = QGridLayout(kpi_widget)
-        kpi_grid.setContentsMargins(0,0,0,0)
-        kpi_grid.setSpacing(12)
+        self._kpi_widget = QWidget()
+        self._kpi_grid = QGridLayout(self._kpi_widget)
+        self._kpi_grid.setContentsMargins(0, 0, 0, 0)
+        self._kpi_grid.setSpacing(8)
         self._kpi_creance      = KpiCard("Créance totale exigible",  "—", "", "#6B21A8")
         self._kpi_encours      = KpiCard("Encours principal",        "—", "", C_RED)
         self._kpi_encours_int  = KpiCard("Encours interne (non SRC)","—", "", "#1E40AF")
@@ -98,22 +111,77 @@ class DashboardTab(QWidget):
         self._kpi_amiable      = KpiCard("Accords amiables",         "—", "", C_BLUE)
         self._kpi_judiciaire   = KpiCard("Contentieux jud.",         "—", "", "#1A1A2E")
 
-        kpi_list = [
+        self._kpi_list = [
             self._kpi_creance,     self._kpi_encours,     self._kpi_encours_int, self._kpi_recouvrement,
             self._kpi_regle,       self._kpi_taux,        self._kpi_remises,     self._kpi_irr,
             self._kpi_impaye,      self._kpi_relance,     self._kpi_amiable,     self._kpi_judiciaire,
         ]
-        for i, w in enumerate(kpi_list):
-            kpi_grid.addWidget(w, i // 4, i % 4)
-
-        top_row.addWidget(kpi_widget, 7)
+        # Cartes KPI cliquables -> navigation directe vers la vue filtrée
+        for card, sig_fn, tip in [
+            (self._kpi_encours,      lambda: self.open_cheques_filter.emit("", "impaye"),          "Voir tous les chèques impayés"),
+            (self._kpi_recouvrement, lambda: self.open_dossiers_filter.emit("recouvrement"),       "Voir les dossiers en recouvrement (SRC)"),
+            (self._kpi_regle,        lambda: self.open_cheques_filter.emit("", "regle"),           "Voir les chèques réglés"),
+            (self._kpi_irr,          lambda: self.open_cheques_filter.emit("", "irrecouvrables"),  "Voir les chèques irrécouvrables"),
+            (self._kpi_impaye,       lambda: self.open_dossiers_filter.emit("impaye"),             "Voir les dossiers impayés"),
+            (self._kpi_relance,      lambda: self.open_dossiers_filter.emit("relance1"),           "Voir les dossiers en relance"),
+            (self._kpi_amiable,      lambda: self.open_dossiers_filter.emit("amiable"),            "Voir les dossiers en accord amiable"),
+            (self._kpi_judiciaire,   lambda: self.open_dossiers_filter.emit("judiciaire"),         "Voir les dossiers judiciaires"),
+            (self._kpi_remises,      self._open_remise_caisse,                                     "Ouvrir la remise en caisse"),
+        ]:
+            card.set_clickable(True, tip)
+            card.clicked.connect(sig_fn)
 
         # ── Répartition statuts ─────────────────────────────────────────
         self._card_repartition = CardWithTitle("📊 Répartition par statut")
+        self._card_repartition.setMinimumWidth(240)
         self._repartition_lay  = self._card_repartition.body()
-        top_row.addWidget(self._card_repartition, 3)
 
-        self._lay.addLayout(top_row)
+        self._layout_mode = None
+        self._apply_responsive_layout(1280)
+        self._lay.addWidget(self._top_box)
+
+        # ── Répartition pièces de rejet (CNP vs Papillon) ───────────────
+        rejet_box = QFrame()
+        rejet_box.setStyleSheet(
+            "QFrame{background:white; border-radius:8px; border:1px solid #E5E7EB;}"
+        )
+        rejet_lay = QHBoxLayout(rejet_box)
+        rejet_lay.setContentsMargins(12, 6, 12, 6)
+        rejet_lay.setSpacing(14)
+        self._lbl_rejet_cnp = SecondaryButton("📄 CNP (ANR) : —")
+        self._lbl_rejet_cnp.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._lbl_rejet_cnp.setStyleSheet(
+            "QPushButton{background:#FCEBEB;color:#A32D2D;border:1px solid #F5C2C2;"
+            "border-radius:6px;padding:4px 10px;font-weight:600;font-size:9pt;}"
+            "QPushButton:hover{background:#FADBD8;}"
+        )
+        self._lbl_rejet_cnp.clicked.connect(lambda: self.open_cheques_rejet_filter.emit("cnp"))
+
+        self._lbl_rejet_pap = SecondaryButton("📎 Papillon de rejet : —")
+        self._lbl_rejet_pap.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._lbl_rejet_pap.setStyleSheet(
+            "QPushButton{background:#EEEDFE;color:#534AB7;border:1px solid #D3D0F9;"
+            "border-radius:6px;padding:4px 10px;font-weight:600;font-size:9pt;}"
+            "QPushButton:hover{background:#E0DDFD;}"
+        )
+        self._lbl_rejet_pap.clicked.connect(lambda: self.open_cheques_rejet_filter.emit("papillon"))
+
+        self._lbl_rejet_oth = SecondaryButton("Non classés : —")
+        self._lbl_rejet_oth.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._lbl_rejet_oth.setStyleSheet(
+            "QPushButton{background:#F1EFE8;color:#5F5E5A;border:1px solid #DDD;"
+            "border-radius:6px;padding:4px 10px;font-size:8.5pt;}"
+            "QPushButton:hover{background:#E7E4DA;}"
+        )
+        self._lbl_rejet_oth.clicked.connect(lambda: self.open_cheques_rejet_filter.emit("other"))
+        lbl_rj_title = QLabel("<b>Impayés par rejet :</b>")
+        lbl_rj_title.setStyleSheet("font-size:9pt; border:none;")
+        rejet_lay.addWidget(lbl_rj_title)
+        rejet_lay.addWidget(self._lbl_rejet_cnp)
+        rejet_lay.addWidget(self._lbl_rejet_pap)
+        rejet_lay.addWidget(self._lbl_rejet_oth)
+        rejet_lay.addStretch()
+        self._lay.addWidget(rejet_box)
 
         # ── Alerte légale ───────────────────────────────────────────────
         alert = QLabel(
@@ -151,7 +219,7 @@ class DashboardTab(QWidget):
 
         # ── Deux colonnes ───────────────────────────────────────────────
         cols = QHBoxLayout()
-        cols.setSpacing(16)
+        cols.setSpacing(12)
 
         # Relances urgentes
         self._card_relances = CardWithTitle("🔔 Relances urgentes")
@@ -165,6 +233,11 @@ class DashboardTab(QWidget):
 
         self._lay.addLayout(cols)
  
+        # Encaissements mensuels (6 derniers mois)
+        self._card_mensuel = CardWithTitle("📈 Encaissements — 6 derniers mois")
+        self._mensuel_lay = self._card_mensuel.body()
+        self._lay.addWidget(self._card_mensuel)
+
         # Suivi Espèces
         self._card_especes = CardWithTitle("💰 Suivi des derniers paiements en espèces")
         esp_body = self._card_especes.body()
@@ -186,6 +259,46 @@ class DashboardTab(QWidget):
         self.refresh()
 
     # ────────────────────────────────────────────────────────────────────
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._apply_responsive_layout(event.size().width())
+
+    def _apply_responsive_layout(self, width: int):
+        if width >= 1120:
+            mode = ("wide", 4)
+        elif width >= 820:
+            mode = ("medium", 3)
+        else:
+            mode = ("narrow", 2)
+        if mode == self._layout_mode:
+            return
+        self._layout_mode = mode
+        kind, kpi_cols = mode
+
+        # Réorganiser la grille des KPI
+        for w in self._kpi_list:
+            self._kpi_grid.removeWidget(w)
+        for i, w in enumerate(self._kpi_list):
+            self._kpi_grid.addWidget(w, i // kpi_cols, i % kpi_cols)
+        for c in range(4):
+            self._kpi_grid.setColumnStretch(c, 1 if c < kpi_cols else 0)
+
+        # Réorganiser KPIs + Répartition (côte à côte si écran large, empilés sinon)
+        self._top_grid.removeWidget(self._kpi_widget)
+        self._top_grid.removeWidget(self._card_repartition)
+        if kind == "wide":
+            self._top_grid.addWidget(self._kpi_widget, 0, 0)
+            self._top_grid.addWidget(self._card_repartition, 0, 1)
+            self._top_grid.setColumnStretch(0, 7)
+            self._top_grid.setColumnStretch(1, 3)
+            self._card_repartition.setMaximumHeight(270)
+        else:
+            self._top_grid.addWidget(self._kpi_widget, 0, 0)
+            self._top_grid.addWidget(self._card_repartition, 1, 0)
+            self._top_grid.setColumnStretch(0, 1)
+            self._top_grid.setColumnStretch(1, 0)
+            self._card_repartition.setMaximumHeight(230)
+
     def _on_alerts_click(self):
         self.open_cheques_filter.emit(self._alerts_target_type, "impaye")
 
@@ -195,6 +308,22 @@ class DashboardTab(QWidget):
         if dlg.exec():
             self.refresh()
 
+    def _export_rapport_mensuel(self):
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
+        from datetime import date
+        default_name = f"Rapport_Recouvrement_{date.today().strftime('%Y-%m')}.pdf"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Enregistrer le rapport mensuel", default_name, "Fichiers PDF (*.pdf)"
+        )
+        if not path:
+            return
+        try:
+            from reports.pdf_generator import rapport_mensuel
+            rapport_mensuel(path)
+            QMessageBox.information(self, "Rapport mensuel", f"✅ Rapport généré :\n{path}")
+        except Exception as e:
+            QMessageBox.critical(self, "Erreur PDF", f"Impossible de générer le rapport :\n{e}")
+
     def refresh(self):
         try:
             stats    = dao.dashboard_stats()
@@ -202,18 +331,37 @@ class DashboardTab(QWidget):
             ech      = dao.echeances_semaine()
             esp      = dao.list_recent_especes(10)
             alerts   = dao.dashboard_alerts()
-            self._apply(stats, relances, ech, alerts)
+            rejet    = dao.get_rejet_repartition()
+            mensuel  = dao.get_encaissements_mensuels(6)
+            self._apply(stats, relances, ech, alerts, rejet)
+            self._update_mensuel(mensuel)
             self._update_especes(esp)
         except Exception as e:
             logging.getLogger(__name__).warning(f"DashboardTab.refresh ignoré : {e}")
 
-    def _apply(self, stats: dict, relances: list, ech: list, alerts: dict | None = None):
+    def _apply(self, stats: dict, relances: list, ech: list, alerts: dict | None = None, rejet: dict | None = None):
+        if rejet:
+            self._lbl_rejet_cnp.setText(
+                f"📄 CNP (ANR) : {rejet['cnp_nb']} chèque(s) · {fmt_money(rejet['cnp_montant'])}"
+            )
+            self._lbl_rejet_pap.setText(
+                f"📎 Papillon de rejet : {rejet['papillon_nb']} chèque(s) · {fmt_money(rejet['papillon_montant'])}"
+            )
+            self._lbl_rejet_oth.setText(
+                f"Non classés : {rejet['other_nb']} ({fmt_money(rejet['other_montant'])})"
+            )
         # Alertes proactives
         alerts = alerts or {}
         alert_parts = []
         n_tr = alerts.get("traites_prescription_30j", 0)
         n_pr = alerts.get("cheques_prescription_30j", 0)
         n_arp = alerts.get("arp_non_regles", 0)
+        n_cnp = alerts.get("cnp_a_reclamer", 0)
+        n_prev = alerts.get("preavis_bct_en_cours", 0)
+        if n_cnp:
+            alert_parts.append(f"🏦 {n_cnp} chèque(s) : préavis BCT (7 j ouvrables) expiré — CNP à réclamer à la banque")
+        if n_prev:
+            alert_parts.append(f"⏱️ {n_prev} chèque(s) en cours de préavis BCT (7 j ouvrables)")
         if n_tr:
             alert_parts.append(f"📄 {n_tr} traite(s) à moins de 30 j de la prescription (art. 335 C.com)")
         if n_pr:
@@ -281,12 +429,16 @@ class DashboardTab(QWidget):
             for r in relances:
                 score = r.get("priorite_score", 0)
                 rows_r.append({
+                    "id": r.get("id"),
                     "numero_dossier": r.get("numero_dossier", ""),
                     "raison_sociale": r.get("raison_sociale", ""),
                     "score_str": f"{score}/100",
                     "montant_fmt": fmt_money(r.get("montant_total", r.get("montant", 0)))
                 })
             tbl_r.load_rows(rows_r, ["numero_dossier", "raison_sociale", "score_str", "montant_fmt"])
+            tbl_r.row_double_clicked.connect(
+                lambda row_d: self.open_dossier_id.emit(int(row_d["id"])) if isinstance(row_d, dict) and row_d.get("id") else None
+            )
             for i, r in enumerate(relances):
                 score = r.get("priorite_score", 0)
                 color = C_RED if score >= 70 else C_AMBER if score >= 40 else C_BLUE
@@ -308,6 +460,7 @@ class DashboardTab(QWidget):
             rows_e = []
             for e in ech:
                 rows_e.append({
+                    "dossier_id": e.get("dossier_id"),
                     "numero_dossier": e.get("numero_dossier", ""),
                     "raison_sociale": e.get("raison_sociale", ""),
                     "date_fmt": fmt_dt(e.get("date_echeance")),
@@ -315,6 +468,9 @@ class DashboardTab(QWidget):
                     "retard": str(e.get("statut","")) == "retard"
                 })
             tbl_e.load_rows(rows_e, ["numero_dossier", "raison_sociale", "date_fmt", "montant_fmt"])
+            tbl_e.row_double_clicked.connect(
+                lambda row_d: self.open_dossier_id.emit(int(row_d["dossier_id"])) if isinstance(row_d, dict) and row_d.get("dossier_id") else None
+            )
             for i, r in enumerate(rows_e):
                 if r["retard"]:
                     item = tbl_e.item(i, 2)
@@ -351,11 +507,14 @@ class DashboardTab(QWidget):
         else:
             chart = QChart()
             chart.addSeries(series)
+            chart.setMargins(QMargins(2, 2, 2, 2))
             chart.setAnimationOptions(QChart.AnimationOption.SeriesAnimations)
             chart.legend().setAlignment(Qt.AlignmentFlag.AlignRight)
-            chart.legend().setFont(QFont("Segoe UI", 9))
+            chart.legend().setFont(QFont("Segoe UI", 8))
             
             chart_view = QChartView(chart)
+            chart_view.setMinimumHeight(180)
+            chart_view.setMaximumHeight(215)
             chart_view.setRenderHint(QPainter.RenderHint.Antialiasing)
             chart_view.setMinimumHeight(280)
             
@@ -399,6 +558,49 @@ class DashboardTab(QWidget):
         fill.setFixedWidth(max(int(track.minimumWidth() * pct / 100), 2))
 
         return w
+
+    def _update_mensuel(self, mensuel: list[dict]):
+        self._clear_layout(self._mensuel_lay, keep_title=True)
+        if not mensuel or all(m["total"] <= 0 for m in mensuel):
+            lbl = QLabel("Aucun encaissement enregistré sur les 6 derniers mois.")
+            lbl.setStyleSheet("color:#888; padding:10px;")
+            self._mensuel_lay.addWidget(lbl)
+            return
+
+        bar_set = QBarSet("Encaissements (DT)")
+        bar_set.setColor(QColor("#0F6E56"))
+        cats = []
+        max_val = 0.0
+        for m in mensuel:
+            bar_set.append(m["total"])
+            cats.append(f"{m['label']} ({m['nb']})")
+            if m["total"] > max_val:
+                max_val = m["total"]
+
+        series = QBarSeries()
+        series.append(bar_set)
+
+        chart = QChart()
+        chart.addSeries(series)
+        chart.setMargins(QMargins(4, 4, 4, 4))
+        chart.legend().setVisible(False)
+
+        axis_x = QBarCategoryAxis()
+        axis_x.append(cats)
+        chart.addAxis(axis_x, Qt.AlignmentFlag.AlignBottom)
+        series.attachAxis(axis_x)
+
+        axis_y = QValueAxis()
+        axis_y.setRange(0, max(100.0, max_val * 1.15))
+        axis_y.setLabelFormat("%.0f DT")
+        chart.addAxis(axis_y, Qt.AlignmentFlag.AlignLeft)
+        series.attachAxis(axis_y)
+
+        cv = QChartView(chart)
+        cv.setRenderHint(QPainter.RenderHint.Antialiasing)
+        cv.setFixedHeight(175)
+        cv.setStyleSheet("background:transparent; border:none;")
+        self._mensuel_lay.addWidget(cv)
 
     def _update_especes(self, especes: list[dict]):
         self._clear_layout(self._especes_lay, keep_title=True)

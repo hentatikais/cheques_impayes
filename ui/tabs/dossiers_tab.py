@@ -118,6 +118,16 @@ class DossiersTab(QWidget):
         self._cmb_cert.currentIndexChanged.connect(self._on_filter)
         fr2.addWidget(QLabel("Certificat:")); fr2.addWidget(self._cmb_cert)
 
+        self._cmb_rejet = QComboBox()
+        self._cmb_rejet.setFixedHeight(34); self._cmb_rejet.setMinimumWidth(145)
+        self._cmb_rejet.setStyleSheet(CMB_STYLE)
+        self._cmb_rejet.addItem("Toutes pièces", None)
+        self._cmb_rejet.addItem("📄 CNP (ANR)", "cnp")
+        self._cmb_rejet.addItem("📎 Papillon de rejet", "papillon")
+        self._cmb_rejet.addItem("Autres / Non classés", "other")
+        self._cmb_rejet.currentIndexChanged.connect(self._on_filter)
+        fr2.addWidget(QLabel("Rejet:")); fr2.addWidget(self._cmb_rejet)
+
         self._btn_class_soc = SecondaryButton("📊 Classement par société")
         self._btn_class_soc.setFixedHeight(34)
         self._btn_class_soc.clicked.connect(self._open_classement_societes)
@@ -178,7 +188,7 @@ class DossiersTab(QWidget):
         self._tbl_chq.setColumnWidth(5, 82)  # Date
         self._tbl_chq.setColumnWidth(6, 120) # Société
         self._tbl_chq.setColumnWidth(7, 130) # Motif
-        self._tbl_chq.setColumnWidth(8, 48)  # Refus
+        self._tbl_chq.setColumnWidth(8, 78)  # Refus
         # Attest. will stretch
         self._tbl_chq.setAlternatingRowColors(True)
         self._tbl_chq.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -236,6 +246,16 @@ class DossiersTab(QWidget):
         self._load_boites()
         self._load_locations()
         self._load_societes()
+        self._load_data()
+
+    def apply_statut_filter(self, statut: str):
+        """Applique un filtre de statut depuis le Tableau de bord."""
+        self._cmb_stat.blockSignals(True)
+        idx = self._cmb_stat.findData(statut or "tous")
+        if idx >= 0:
+            self._cmb_stat.setCurrentIndex(idx)
+        self._cmb_stat.blockSignals(False)
+        self._offset = 0
         self._load_data()
 
     def _load_societes(self):
@@ -306,13 +326,15 @@ class DossiersTab(QWidget):
                     direction = "DESC" if order == Qt.SortOrder.DescendingOrder else "ASC"
                     order_by = f"{db_col} {direction}"
                     
+        rejet_type = self._cmb_rejet.currentData() if hasattr(self, "_cmb_rejet") else None
         rows   = dao.list_dossiers(statut=statut, search=search,
                                    boite_id=boite, limit=self._page,
                                    offset=self._offset,
                                    emplacement_physique=loc,
                                    order_by=order_by,
                                    societe_id=soc_id,
-                                   certificat_paiement=cert)
+                                   certificat_paiement=cert,
+                                   rejet_type=rejet_type)
         # Formater
         for r in rows:
             r["montant_total_fmt"]      = fmt_money(r.get("montant_total",0))
@@ -332,7 +354,7 @@ class DossiersTab(QWidget):
         self._table.load_rows(rows, COLS_KEYS)
         self._color_rows(rows)
 
-        total = dao.count_dossiers(statut, certificat_paiement=cert, societe_id=soc_id)
+        total = dao.count_dossiers(statut, certificat_paiement=cert, societe_id=soc_id, rejet_type=rejet_type)
         self._lbl_count.setText(f"{total} dossier(s)")
         page  = self._offset // self._page + 1
         pages = max((total-1)//self._page+1, 1)
@@ -445,7 +467,13 @@ class DossiersTab(QWidget):
                 is_tr = (chq.get("type_effet") or "cheque") == "traite"
                 num_disp = f"📄 {chq.get('numero_cheque','')}" if is_tr else chq.get("numero_cheque","")
                 dt_disp = fmt_dt(chq.get("date_echeance") or chq.get("date_cheque")) if is_tr else fmt_dt(chq.get("date_cheque"))
-                refus_disp = ("P" if chq.get("protet_recu") else ("SP" if chq.get("sans_protet") else "—")) if is_tr else ("✓" if chq.get("attestation") else "—")
+                rejet_info = dao.classify_motif_rejet(chq.get("motif_refus")) if not is_tr else {}
+                if is_tr:
+                    refus_disp = "P" if chq.get("protet_recu") else ("SP" if chq.get("sans_protet") else "—")
+                elif chq.get("attestation"):
+                    refus_disp = rejet_info.get("doc_short") or "✓"
+                else:
+                    refus_disp = "—"
                 vals = [
                     num_disp,
                     chq.get("banque",""),
@@ -462,6 +490,9 @@ class DossiersTab(QWidget):
                     item.setTextAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
                     if ci == 0: # N° Chèque
                         item.setData(Qt.ItemDataRole.UserRole, chq.get("id"))
+                    if ci == 7 and not is_tr and chq.get("attestation") and rejet_info.get("doc_type"):
+                        item.setForeground(QBrush(QColor(rejet_info["fg"])))
+                        item.setBackground(QBrush(QColor(rejet_info["bg"])))
                     if ci == 8 and chq.get("certificat_paiement"):
                         item.setForeground(QBrush(QColor("#0F6E56")))
                         item.setBackground(QBrush(QColor("#E1F5EE")))
@@ -502,6 +533,12 @@ class DossiersTab(QWidget):
                            "QMenu::item{padding:7px 20px;font-size:9pt;color:#222;border-radius:5px;}"
                            "QMenu::item:selected{background:#EBF5FB;color:#1A5276;}")
         
+        chq_obj = dao.get_cheque(cheque_id)
+        if chq_obj and chq_obj.get("statut_cheque") in ("regle", "partiellement"):
+            act_unpay = menu.addAction(f"↩️  Annuler le règlement du chèque N° {num}")
+            act_unpay.triggered.connect(lambda: self._annuler_reglement_cheque(cheque_id, num))
+            menu.addSeparator()
+
         act_edit = menu.addAction("✏️  Modifier le chèque")
         act_edit.triggered.connect(lambda: self._edit_cheque(cheque_id))
 
@@ -561,6 +598,24 @@ class DossiersTab(QWidget):
         if did is not None:
             self._load_cheques(did)
         self._load_data()
+
+    def _annuler_reglement_cheque(self, cheque_id: int, num: str):
+        ret = QMessageBox.question(
+            self, "Annuler le règlement",
+            f"Remettre le titre N° {num} en statut impayé ?\n"
+            "Le paiement associé sera automatiquement ajusté (ou supprimé s'il ne concernait que ce titre).",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ret != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            dao.annuler_reglement_cheque(cheque_id)
+            did = getattr(self, "_current_dossier_id", None)
+            if did is not None:
+                self._load_cheques(did)
+            self._load_data()
+        except Exception as e:
+            QMessageBox.critical(self, "Erreur", f"Impossible d'annuler le règlement :\n{e}")
 
     def _delete_cheque(self, cheque_id: int):
         ret = QMessageBox.question(

@@ -39,6 +39,145 @@ def normalize_numero_cheque(num: str | None, type_effet: str = "cheque") -> str:
     return s
 
 
+# ── Classification des motifs de rejet de chèque (Code de commerce / BCT / SIBTEL) ──
+MOTIFS_REJET_CNP: list[str] = [
+    "ABSENCE DE PROVISION",
+    "PROVISION INSUFFISANTE",
+    "PROVISION INDISPONIBLE",
+    "COMPTE CLÔTURÉ",
+    "OPPOSITION DU TIREUR",
+]
+
+MOTIFS_REJET_PAPILLON: list[str] = [
+    "SIGNATURE NON CONFORME",
+    "ABSENCE DE SIGNATURE",
+    "CHÈQUE BARRÉ / IRRÉGULIER",
+    "SURCHARGE / RATURE NON APPROUVÉE",
+    "DISCORDANCE MONTANT (CHIFFRES / LETTRES)",
+    "ENDOSSEMENT IRRÉGULIER",
+    "VICE DE FORME / MENTION MANQUANTE",
+    "DÉCÈS DU TIREUR",
+    "CHÈQUE PRESCRIT / PÉRIMÉ",
+    "VALEUR CONTREFAITE / FALSIFIÉE",
+    "PAPILLON DE REJET",
+]
+
+MOTIFS_REJET: list[str] = MOTIFS_REJET_CNP + MOTIFS_REJET_PAPILLON
+
+
+def classify_motif_rejet(motif: str | None) -> dict:
+    """Détermine la pièce bancaire générée par un motif de rejet de chèque en Tunisie :
+    - CNP (ANR) : incidents de provision (absence, insuffisance, indisponibilité),
+      compte clôturé, opposition du tireur (art. 410 ter C.com / Circulaire BCT).
+    - Papillon de rejet : vices de forme et irrégularités matérielles (signature non conforme,
+      absence de signature, surcharge/rature, chèque barré/irrégulier, endossement irrégulier,
+      discordance lettres/chiffres, mention manquante, décès, prescrit, etc. — art. 410 bis C.com).
+    """
+    import unicodedata
+    raw = (motif or "").strip()
+    norm = "".join(
+        ch for ch in unicodedata.normalize("NFD", raw.upper())
+        if unicodedata.category(ch) != "Mn"
+    )
+    if not norm:
+        return {
+            "doc_type": "",
+            "doc_short": "",
+            "doc_label": "",
+            "checkbox_label": "Attestation de refus (banque) reçue",
+            "detail": "",
+            "bg": "#F1EFE8",
+            "fg": "#5F5E5A",
+        }
+
+    papillon_kw = (
+        "PAPILLON", "SIGNATURE", "SIGNTURE", "SIGNEE", "SIGNE",
+        "VICE DE FORME", "SURCHARGE", "RATURE", "IRREGULIER", "BARRE",
+        "ENDOSSEMENT", "DISCORDANCE", "MENTION", "DECED", "DECES",
+        "PRESCRIT", "PERIME", "CONTREFAIT", "FALSIF", "MAL PRESENTE",
+        "MAL SAISIE", "ERREUR",
+    )
+    cnp_kw = (
+        "CNP", "ANR", "PROVISION", "INSUFFIS", "CLOTUR", "OPPOSITION",
+        "INDISPONIBLE", "SANS PROVISION",
+    )
+
+    if any(k in norm for k in papillon_kw):
+        return {
+            "doc_type": "papillon",
+            "doc_short": "Papillon",
+            "doc_label": "Papillon de rejet (Vice de forme)",
+            "checkbox_label": "Papillon de rejet (banque) reçu",
+            "detail": "Irrégularité formelle / vice de forme — Papillon de rejet (art. 410 bis C.com : provision réservée si disponible)",
+            "bg": "#EEEDFE",
+            "fg": "#534AB7",
+        }
+    if any(k in norm for k in cnp_kw):
+        return {
+            "doc_type": "cnp",
+            "doc_short": "CNP (ANR)",
+            "doc_label": "CNP (ANR) — Certificat de Non-Paiement",
+            "checkbox_label": "CNP (ANR) — Certificat de Non-Paiement reçu",
+            "detail": "Incident de provision / opposition — Certificat de Non-Paiement (CNP / ANR, art. 410 ter C.com / BCT)",
+            "bg": "#FCEBEB",
+            "fg": "#A32D2D",
+        }
+    return {
+        "doc_type": "",
+        "doc_short": "",
+        "doc_label": "",
+        "checkbox_label": "Attestation de refus (banque) reçue",
+        "detail": "",
+        "bg": "#F1EFE8",
+        "fg": "#5F5E5A",
+    }
+
+
+def sql_rejet_type_clause(col: str, rejet_type: str | None) -> str:
+    """Retourne une clause SQLite filtrant une colonne `motif_refus` selon
+    'cnp', 'papillon' ou 'other' (cohérente avec `classify_motif_rejet`).
+    """
+    if not rejet_type:
+        return "1=1"
+    u = f"UPPER(COALESCE({col}, ''))"
+    pap_cond = (
+        f"({u} LIKE '%PAPILLON%' OR {u} LIKE '%SIGNATURE%' OR {u} LIKE '%SIGNTURE%' "
+        f"OR {u} LIKE '%SIGNEE%' OR {u} LIKE '%SIGNE%' OR {u} LIKE '%VICE DE FORME%' "
+        f"OR {u} LIKE '%SURCHARGE%' OR {u} LIKE '%RATURE%' OR {u} LIKE '%IRRÉGULIER%' "
+        f"OR {u} LIKE '%IRREGULIER%' OR {u} LIKE '%BARRÉ%' OR {u} LIKE '%BARRE%' "
+        f"OR {u} LIKE '%ENDOSSEMENT%' OR {u} LIKE '%DISCORDANCE%' OR {u} LIKE '%MENTION%' "
+        f"OR {u} LIKE '%DECED%' OR {u} LIKE '%DÉCÈS%' OR {u} LIKE '%DECES%' "
+        f"OR {u} LIKE '%PRESCRIT%' OR {u} LIKE '%PÉRIMÉ%' OR {u} LIKE '%PERIME%' "
+        f"OR {u} LIKE '%CONTREFAIT%' OR {u} LIKE '%FALSIF%' OR {u} LIKE '%MAL PRESENTE%' "
+        f"OR {u} LIKE '%MAL SAISIE%' OR {u} LIKE '%ERREUR%')"
+    )
+    cnp_cond = (
+        f"(NOT {pap_cond} AND ("
+        f"{u} LIKE '%CNP%' OR {u} LIKE '%ANR%' OR {u} LIKE '%PROVISION%' "
+        f"OR {u} LIKE '%INSUFFIS%' OR {u} LIKE '%CLÔTUR%' OR {u} LIKE '%CLOTUR%' "
+        f"OR {u} LIKE '%OPPOSITION%' OR {u} LIKE '%INDISPONIBLE%'))"
+    )
+    if rejet_type == "papillon":
+        return pap_cond
+    if rejet_type == "cnp":
+        return cnp_cond
+    if rejet_type == "other":
+        return f"(NOT {pap_cond} AND NOT {cnp_cond})"
+    return "1=1"
+
+
+def add_business_days(start: date, days: int) -> date:
+    """Ajoute `days` jours ouvrables bancaires (lundi–vendredi, règle BCT Tunisie)."""
+    from datetime import timedelta
+    cur = start
+    added = 0
+    while added < days:
+        cur += timedelta(days=1)
+        if cur.weekday() < 5:  # 0=lun .. 4=ven
+            added += 1
+    return cur
+
+
 def legal_info_effet(chq: dict) -> dict:
     """Calcule le régime juridique tunisien (Code de commerce / Loi n° 2024-41) d'un effet."""
     from datetime import timedelta
@@ -132,6 +271,14 @@ def legal_info_effet(chq: dict) -> dict:
         regime = "penal_loi_2024"
         regime_label = f"Régime pénal / conciliation possible (> {seuil_penal:,.0f} DT — Loi 2024-41)".replace(",", " ")
 
+    bct_preavis_fin = ""
+    bct_cnp_pret = False
+    if dt_pr is not None and not bool(chq.get("attestation")):
+        if classify_motif_rejet(chq.get("motif_refus"))["doc_type"] == "cnp":
+            fin_preavis = add_business_days(dt_pr, 7)
+            bct_preavis_fin = fin_preavis.isoformat()
+            bct_cnp_pret = today >= fin_preavis
+
     return {
         "type_effet": "cheque",
         "regime": regime,
@@ -141,6 +288,8 @@ def legal_info_effet(chq: dict) -> dict:
         "prescription_jours": duree_j,
         "prescription_restants": restant,
         "prescription_article": article,
+        "bct_preavis_fin": bct_preavis_fin,
+        "bct_cnp_pret": bct_cnp_pret,
     }
 
 
@@ -238,7 +387,8 @@ def list_dossiers(statut: str | None = None, search: str | None = None,
                   emplacement_physique: str | None = None,
                   order_by: str | None = None,
                   societe_id: int | None = None,
-                  certificat_paiement: int | None = None) -> list[dict]:
+                  certificat_paiement: int | None = None,
+                  rejet_type: str | None = None) -> list[dict]:
     # FTS si recherche texte
     fts_ids = None
     if search and len(search.strip()) >= 2:
@@ -265,6 +415,9 @@ def list_dossiers(statut: str | None = None, search: str | None = None,
             where.append("EXISTS (SELECT 1 FROM cheques ch WHERE ch.dossier_id = v_dossiers.id AND COALESCE(ch.certificat_paiement, 0) = 1)")
         else:
             where.append("NOT EXISTS (SELECT 1 FROM cheques ch WHERE ch.dossier_id = v_dossiers.id AND COALESCE(ch.certificat_paiement, 0) = 1)")
+    if rejet_type in ("cnp", "papillon", "other"):
+        rc = sql_rejet_type_clause("ch.motif_refus", rejet_type)
+        where.append(f"EXISTS (SELECT 1 FROM cheques ch WHERE ch.dossier_id = v_dossiers.id AND {rc})")
     if fts_ids is not None:
         where.append(f"id IN ({','.join('?'*len(fts_ids))})")
         params.extend(fts_ids)
@@ -319,6 +472,7 @@ def count_dossiers(
     statut: str | None = None,
     certificat_paiement: int | None = None,
     societe_id: int | None = None,
+    rejet_type: str | None = None,
 ) -> int:
     where, params = ["1=1"], []
     if statut and statut != "tous":
@@ -334,6 +488,9 @@ def count_dossiers(
             where.append("EXISTS (SELECT 1 FROM cheques ch WHERE ch.dossier_id = dossiers.id AND COALESCE(ch.certificat_paiement, 0) = 1)")
         else:
             where.append("NOT EXISTS (SELECT 1 FROM cheques ch WHERE ch.dossier_id = dossiers.id AND COALESCE(ch.certificat_paiement, 0) = 1)")
+    if rejet_type in ("cnp", "papillon", "other"):
+        rc = sql_rejet_type_clause("ch.motif_refus", rejet_type)
+        where.append(f"EXISTS (SELECT 1 FROM cheques ch WHERE ch.dossier_id = dossiers.id AND {rc})")
     r = query(f"SELECT COUNT(*) AS n FROM dossiers WHERE {' AND '.join(where)}", params)
     return r[0]["n"] if r else 0
 
@@ -1326,6 +1483,448 @@ def supprimer_paiement(pay_id: int, action_id: int | None = None):
     )
 
 
+def annuler_reglement_cheque(cheque_id: int) -> dict:
+    """Annule le règlement d'un chèque spécifique (remise en impayé) et ajuste
+    automatiquement le paiement associé (y compris s'il s'agit d'un paiement groupé).
+    Bloque uniquement si le paiement est lié à une remise en caisse réelle dans `remises_caisse`.
+    """
+    r = query("SELECT * FROM cheques WHERE id=?", (cheque_id,))
+    if not r:
+        raise ValueError("Chèque introuvable.")
+    chq = r[0]
+    dossier_id = chq["dossier_id"]
+    paid = round(float(chq.get("montant_rembourse") or 0.0), 3)
+    remise = round(float(chq.get("remise_principal") or 0.0), 3)
+    if chq.get("statut_cheque") == "impaye" and paid < 0.005 and remise < 0.005:
+        raise ValueError("Ce chèque est déjà en statut impayé.")
+
+    # Trouver les paiements du dossier qui référencent ce chèque
+    pays = query("SELECT * FROM paiements WHERE dossier_id=? ORDER BY id DESC", (dossier_id,))
+    linked_pays: list[tuple[dict, list[int]]] = []
+    for p in pays:
+        try:
+            cids = [int(x) for x in json.loads(p.get("cheques_soldes") or "[]")]
+        except Exception:
+            cids = []
+        if cheque_id in cids:
+            linked_pays.append((p, cids))
+
+    # Vérifier qu'aucun paiement lié n'appartient à une vraie remise en caisse validée
+    if linked_pays:
+        remises = query("SELECT id, paiements_ids FROM remises_caisse")
+        remis_pay_ids: set[int] = set()
+        for rm in remises:
+            try:
+                for x in json.loads(rm.get("paiements_ids") or "[]"):
+                    remis_pay_ids.add(int(x))
+            except Exception:
+                pass
+        for p, _cids in linked_pays:
+            if p["id"] in remis_pay_ids:
+                raise ValueError(
+                    f"Impossible d'annuler : le paiement #{p['id']} est inclus dans une remise en caisse validée."
+                )
+
+    adjusted_pays = 0
+    deleted_pays = 0
+    with DB() as conn:
+        # 1. Remettre le chèque en impayé
+        conn.execute(
+            """UPDATE cheques
+               SET statut_cheque='impaye',
+                   montant_rembourse=0.0,
+                   remise_principal=0.0,
+                   date_remboursement=''
+               WHERE id=?""",
+            (cheque_id,),
+        )
+
+        # 2. Ajuster ou supprimer les paiements liés
+        left_paid = paid
+        left_remise = remise
+        for p, cids in linked_pays:
+            new_cids = [c for c in cids if c != cheque_id]
+            p_verse = round(float(p.get("montant_verse") or 0.0), 3)
+            p_rem = round(float(p.get("remise_principal") or 0.0), 3)
+            sub_v = min(p_verse, left_paid) if left_paid > 0 else 0.0
+            sub_r = min(p_rem, left_remise) if left_remise > 0 else 0.0
+            left_paid = round(max(0.0, left_paid - sub_v), 3)
+            left_remise = round(max(0.0, left_remise - sub_r), 3)
+            new_verse = round(max(0.0, p_verse - sub_v), 3)
+            new_rem = round(max(0.0, p_rem - sub_r), 3)
+
+            if not new_cids or (new_verse < 0.005 and new_rem < 0.005):
+                conn.execute("DELETE FROM paiements WHERE id=?", (p["id"],))
+                conn.execute(
+                    """DELETE FROM actions
+                       WHERE id IN (
+                           SELECT id FROM actions
+                           WHERE dossier_id=? AND type_action='Paiement reçu'
+                             AND abs(montant - ?) < 0.005
+                             AND substr(date_action, 1, 10) = ?
+                           ORDER BY id DESC LIMIT 1
+                       )""",
+                    (dossier_id, p_verse, p.get("date_paiement", "")[:10]),
+                )
+                deleted_pays += 1
+            else:
+                conn.execute(
+                    "UPDATE paiements SET montant_verse=?, remise_principal=?, cheques_soldes=? WHERE id=?",
+                    (new_verse, new_rem, json.dumps(new_cids), p["id"]),
+                )
+                adjusted_pays += 1
+
+        # 3. Mettre à jour le statut du dossier si nécessaire
+        d_row = conn.execute("SELECT statut FROM dossiers WHERE id=?", (dossier_id,)).fetchone()
+        if d_row and d_row[0] == "regle":
+            conn.execute(
+                "UPDATE dossiers SET statut='impaye', updated_at=strftime('%Y-%m-%dT%H:%M:%S','now') WHERE id=?",
+                (dossier_id,),
+            )
+
+    log_audit(
+        "PAIEMENT_SUPPR",
+        "cheque",
+        cheque_id,
+        f"Annulation règlement titre N°{chq.get('numero_cheque','')} (dossier #{dossier_id}) · "
+        f"Montant annulé {paid:.3f} DT · Paiements ajustés: {adjusted_pays}, supprimés: {deleted_pays}",
+    )
+    return {
+        "cheque_id": cheque_id,
+        "dossier_id": dossier_id,
+        "montant_annule": paid,
+        "adjusted_pays": adjusted_pays,
+        "deleted_pays": deleted_pays,
+    }
+
+
+def find_duplicate_cheque(
+    numero_cheque: str,
+    banque: str = "",
+    exclude_id: int | None = None,
+    type_effet: str = "cheque",
+) -> list[dict]:
+    """Recherche des effets existants ayant le même numéro (et même banque si renseignée)."""
+    num = normalize_numero_cheque(numero_cheque, type_effet=type_effet)
+    if not num:
+        return []
+    where = ["c.numero_cheque = ?"]
+    params: list = [num]
+    if (banque or "").strip():
+        where.append("LOWER(TRIM(COALESCE(c.banque,''))) = LOWER(TRIM(?))")
+        params.append(banque.strip())
+    if exclude_id is not None:
+        where.append("c.id != ?")
+        params.append(exclude_id)
+    return query(
+        f"""SELECT c.id, c.numero_cheque, c.banque, c.montant, c.statut_cheque,
+                   d.numero_dossier, de.raison_sociale
+            FROM cheques c
+            JOIN dossiers d ON c.dossier_id = d.id
+            JOIN debiteurs de ON d.debiteur_id = de.id
+            WHERE {' AND '.join(where)}
+            ORDER BY c.id DESC LIMIT 5""",
+        tuple(params),
+    )
+
+
+def get_rejet_repartition() -> dict:
+    """Répartition des chèques impayés entre CNP (ANR), Papillon de rejet et Non classés."""
+    rows = query(
+        """SELECT motif_refus,
+                  MAX(0, montant - COALESCE(montant_rembourse,0) - COALESCE(remise_principal,0)) AS reste
+           FROM cheques
+           WHERE statut_cheque NOT IN ('regle','irrecouvrables')
+             AND COALESCE(type_effet,'cheque') = 'cheque'"""
+    )
+    res = {
+        "cnp_nb": 0, "cnp_montant": 0.0,
+        "papillon_nb": 0, "papillon_montant": 0.0,
+        "other_nb": 0, "other_montant": 0.0,
+    }
+    for r in rows:
+        dt = classify_motif_rejet(r.get("motif_refus"))["doc_type"]
+        val = float(r.get("reste") or 0.0)
+        if dt == "cnp":
+            res["cnp_nb"] += 1
+            res["cnp_montant"] += val
+        elif dt == "papillon":
+            res["papillon_nb"] += 1
+            res["papillon_montant"] += val
+        else:
+            res["other_nb"] += 1
+            res["other_montant"] += val
+    res["cnp_montant"] = round(res["cnp_montant"], 3)
+    res["papillon_montant"] = round(res["papillon_montant"], 3)
+    res["other_montant"] = round(res["other_montant"], 3)
+    return res
+
+
+def run_db_audit() -> dict:
+    """Exécute un audit complet d'intégrité technique et métier sur la base."""
+    from core.database import _get_conn
+    conn = _get_conn()
+    integrity = [r[0] for r in conn.execute("PRAGMA integrity_check").fetchall()]
+    fk_violations = len(conn.execute("PRAGMA foreign_key_check").fetchall())
+
+    dos_regle_avec_imp = query(
+        """SELECT d.id, d.numero_dossier, COUNT(c.id) AS nb
+           FROM dossiers d JOIN cheques c ON c.dossier_id = d.id
+           WHERE d.statut = 'regle' AND c.statut_cheque NOT IN ('regle','irrecouvrables')
+           GROUP BY d.id"""
+    )
+    dos_actifs_sans_imp = query(
+        """SELECT d.id, d.numero_dossier, d.statut,
+                  SUM(CASE WHEN c.statut_cheque='regle' THEN 1 ELSE 0 END) AS nb_reg
+           FROM dossiers d JOIN cheques c ON c.dossier_id = d.id
+           WHERE d.statut NOT IN ('regle','irrecouvrables')
+           GROUP BY d.id
+           HAVING nb_reg > 0
+              AND SUM(CASE WHEN c.statut_cheque NOT IN ('regle','irrecouvrables') THEN 1 ELSE 0 END) = 0"""
+    )
+    ecarts_paiements = query(
+        """WITH chq AS (SELECT dossier_id, ROUND(SUM(COALESCE(montant_rembourse,0)),3) AS s FROM cheques GROUP BY dossier_id),
+                pay AS (SELECT dossier_id, ROUND(SUM(COALESCE(montant_verse,0)),3) AS s FROM paiements GROUP BY dossier_id)
+           SELECT d.id, d.numero_dossier, COALESCE(chq.s,0) AS sum_chq, COALESCE(pay.s,0) AS sum_pay
+           FROM dossiers d
+           LEFT JOIN chq ON chq.dossier_id = d.id
+           LEFT JOIN pay ON pay.dossier_id = d.id
+           WHERE ABS(COALESCE(pay.s,0) - COALESCE(chq.s,0)) > 0.01"""
+    )
+    doublons = query(
+        """SELECT numero_cheque, banque, COUNT(*) AS n
+           FROM cheques WHERE TRIM(COALESCE(numero_cheque,'')) != ''
+           GROUP BY numero_cheque, banque HAVING n > 1"""
+    )
+    legacy_motifs = preview_legacy_motifs()
+    return {
+        "integrity_ok": integrity == ["ok"],
+        "integrity": integrity,
+        "fk_violations": fk_violations,
+        "dos_regle_avec_imp": dos_regle_avec_imp,
+        "dos_actifs_sans_imp": dos_actifs_sans_imp,
+        "ecarts_paiements": ecarts_paiements,
+        "nb_doublons": len(doublons),
+        "nb_legacy_motifs": sum(x["count"] for x in legacy_motifs),
+        "legacy_motifs_preview": legacy_motifs[:10],
+    }
+
+
+def fix_db_inconsistencies() -> dict:
+    """Corrige automatiquement les incohérences de statut dossier ↔ chèques."""
+    audit = run_db_audit()
+    fixed_to_regle = 0
+    fixed_to_impaye = 0
+    with DB() as conn:
+        for d in audit["dos_actifs_sans_imp"]:
+            conn.execute(
+                "UPDATE dossiers SET statut='regle', updated_at=strftime('%Y-%m-%dT%H:%M:%S','now') WHERE id=?",
+                (d["id"],),
+            )
+            fixed_to_regle += 1
+        for d in audit["dos_regle_avec_imp"]:
+            conn.execute(
+                "UPDATE dossiers SET statut='impaye', updated_at=strftime('%Y-%m-%dT%H:%M:%S','now') WHERE id=?",
+                (d["id"],),
+            )
+            fixed_to_impaye += 1
+    if fixed_to_regle or fixed_to_impaye:
+        log_audit(
+            "AUDIT_CORRECTION",
+            "system",
+            0,
+            f"Réparation cohérence : {fixed_to_regle} dossier(s) → regle, {fixed_to_impaye} dossier(s) → impaye",
+        )
+    return {"fixed_to_regle": fixed_to_regle, "fixed_to_impaye": fixed_to_impaye}
+
+
+def preview_legacy_motifs() -> list[dict]:
+    """Liste les anciens motif_refus non reconnus (réf. BC, noms d'agents, etc.)."""
+    rows = query("SELECT motif_refus, COUNT(*) AS cnt FROM cheques GROUP BY motif_refus ORDER BY cnt DESC")
+    out = []
+    for r in rows:
+        m = (r.get("motif_refus") or "").strip()
+        if not m:
+            continue
+        if not classify_motif_rejet(m)["doc_type"]:
+            out.append({"motif": m, "count": int(r["cnt"])})
+    return out
+
+
+def normalize_legacy_motifs() -> int:
+    """Déplace les anciens motifs non standards (BC, noms d'agents, sociétés…) dans `notes`
+    et nettoie `motif_refus` (vide pour 'NON VERSEE'/'PAS VERSEE', 'ABSENCE DE PROVISION' sinon).
+    """
+    rows = query("SELECT id, motif_refus, notes FROM cheques")
+    updates = []
+    for r in rows:
+        m = (r.get("motif_refus") or "").strip()
+        if not m or classify_motif_rejet(m)["doc_type"]:
+            continue
+        existing_notes = (r.get("notes") or "").strip()
+        if m.lower() not in existing_notes.lower():
+            new_notes = f"{existing_notes} · {m}" if existing_notes else m
+        else:
+            new_notes = existing_notes
+        m_up = m.upper()
+        if "NON VERSE" in m_up or "PAS VERSE" in m_up:
+            new_motif = ""
+        else:
+            new_motif = "ABSENCE DE PROVISION"
+        updates.append((new_motif, new_notes, r["id"]))
+    if not updates:
+        return 0
+    with DB() as conn:
+        conn.executemany("UPDATE cheques SET motif_refus=?, notes=? WHERE id=?", updates)
+    log_audit(
+        "AUDIT_CORRECTION",
+        "cheque",
+        0,
+        f"Normalisation de {len(updates)} ancien(s) motif(s) Excel non standards vers notes",
+    )
+    return len(updates)
+
+
+def get_encaissements_mensuels(nb_mois: int = 6) -> list[dict]:
+    """Retourne les encaissements mensuels (montant + nb paiements) sur les N derniers mois."""
+    today = date.today()
+    months: list[str] = []
+    y, m = today.year, today.month
+    for _ in range(nb_mois):
+        months.append(f"{y:04d}-{m:02d}")
+        m -= 1
+        if m == 0:
+            m = 12
+            y -= 1
+    months.reverse()
+
+    rows = query(
+        """SELECT substr(date_paiement, 1, 7) AS mois,
+                  ROUND(SUM(COALESCE(montant_verse, 0)), 3) AS total,
+                  COUNT(*) AS nb
+           FROM paiements
+           WHERE substr(date_paiement, 1, 7) >= ?
+           GROUP BY mois""",
+        (months[0],),
+    )
+    by_m = {r["mois"]: r for r in rows}
+    return [
+        {
+            "mois": ym,
+            "label": f"{ym[5:7]}/{ym[2:4]}",
+            "total": float(by_m[ym]["total"]) if ym in by_m else 0.0,
+            "nb": int(by_m[ym]["nb"]) if ym in by_m else 0,
+        }
+        for ym in months
+    ]
+
+
+def list_remises_caisse(limit: int = 100) -> list[dict]:
+    """Liste l'historique des remises en caisse validées."""
+    return query(
+        "SELECT * FROM remises_caisse ORDER BY date_remise DESC, id DESC LIMIT ?",
+        (limit,),
+    )
+
+
+def get_remise_caisse_detail(remise_id: int) -> dict | None:
+    """Retourne une remise en caisse avec le détail de ses paiements."""
+    r = query("SELECT * FROM remises_caisse WHERE id=?", (remise_id,))
+    if not r:
+        return None
+    rem = dict(r[0])
+    try:
+        pids = [int(x) for x in json.loads(rem.get("paiements_ids") or "[]")]
+    except Exception:
+        pids = []
+    if pids:
+        ph = ",".join("?" * len(pids))
+        rem["paiements"] = query(
+            f"""SELECT p.*, d.numero_dossier, de.raison_sociale
+                FROM paiements p
+                JOIN dossiers d ON p.dossier_id = d.id
+                JOIN debiteurs de ON d.debiteur_id = de.id
+                WHERE p.id IN ({ph})
+                ORDER BY p.date_paiement DESC, p.id DESC""",
+            tuple(pids),
+        )
+    else:
+        rem["paiements"] = []
+    return rem
+
+
+def global_quick_search(term: str, limit: int = 25) -> list[dict]:
+    """Recherche rapide transversale (dossier, débiteur, téléphone, N° chèque)."""
+    q = (term or "").strip()
+    if not q:
+        return []
+    like = f"%{q}%"
+    return query(
+        """SELECT DISTINCT d.id AS dossier_id, d.numero_dossier, d.statut,
+                  de.raison_sociale, de.telephone,
+                  (SELECT COUNT(*) FROM cheques c2 WHERE c2.dossier_id = d.id) AS nb_cheques,
+                  (SELECT ROUND(SUM(c2.montant), 3) FROM cheques c2 WHERE c2.dossier_id = d.id) AS montant_total,
+                  (SELECT GROUP_CONCAT(c3.numero_cheque, ', ')
+                   FROM cheques c3 WHERE c3.dossier_id = d.id AND c3.numero_cheque LIKE ?) AS matched_cheques
+           FROM dossiers d
+           JOIN debiteurs de ON d.debiteur_id = de.id
+           LEFT JOIN cheques c ON c.dossier_id = d.id
+           WHERE d.numero_dossier LIKE ?
+              OR de.raison_sociale LIKE ?
+              OR de.telephone LIKE ?
+              OR de.telephone2 LIKE ?
+              OR c.numero_cheque LIKE ?
+           ORDER BY d.priorite_score DESC, d.id DESC
+           LIMIT ?""",
+        (like, like, like, like, like, like, limit),
+    )
+
+
+def build_relance_message(dossier_id: int, lang: str = "fr") -> tuple[str, str]:
+    """Génère un message de relance amiable (FR ou AR) et le numéro WhatsApp/SMS nettoyé."""
+    dos = get_dossier(dossier_id)
+    if not dos:
+        raise ValueError("Dossier introuvable.")
+    chqs = [
+        c for c in list_cheques(dossier_id)
+        if c.get("statut_cheque") not in ("regle", "irrecouvrables")
+    ]
+    soc = (get_param("raison_sociale_societe", "") or "notre société").strip()
+    nom = (dos.get("raison_sociale") or "").strip()
+    raw_tel = (dos.get("telephone") or dos.get("telephone2") or "").strip()
+    digits = "".join(ch for ch in raw_tel if ch.isdigit())
+    if len(digits) == 8:
+        digits = "216" + digits
+
+    nums = ", ".join(c.get("numero_cheque") or "" for c in chqs[:4] if c.get("numero_cheque"))
+    if len(chqs) > 4:
+        nums += f" (+{len(chqs) - 4})"
+    reste = round(
+        sum(
+            max(0.0, float(c.get("montant") or 0) - float(c.get("montant_rembourse") or 0) - float(c.get("remise_principal") or 0))
+            for c in chqs
+        ),
+        3,
+    )
+    mt_str = f"{reste:,.3f} DT".replace(",", " ")
+
+    if lang == "ar":
+        msg = (
+            f"السلام عليكم {nom}،\n"
+            f"نذكركم من {soc} بخصوص الملف عدد {dos.get('numero_dossier', '')} "
+            f"(شيك عدد : {nums or '—'}) بمبلغ متبقي قدره {mt_str}.\n"
+            f"الرجاء الاتصال بنا في أقرب وقت لتسوية الوضعية بصفة ودية. شكراً."
+        )
+    else:
+        msg = (
+            f"Bonjour {nom},\n"
+            f"Nous vous contactons de la part de {soc} concernant le dossier {dos.get('numero_dossier', '')} "
+            f"(chèque(s) N° {nums or '—'}) présentant un solde impayé de {mt_str}.\n"
+            f"Merci de nous contacter rapidement afin de convenir d'une régularisation amiable. Cordialement."
+        )
+    return digits, msg
+
+
 
 # ═════════════════════════════════════════════════════════════════════════════
 # ACTIONS
@@ -1571,10 +2170,35 @@ def dashboard_alerts() -> dict:
         WHERE COALESCE(arp_recue, 0) = 1
           AND statut_cheque NOT IN ('regle', 'irrecouvrables')
     """)
+    # Suivi délai de préavis / régularisation BCT (7 jours ouvrables après présentation)
+    r_bct = query("""
+        SELECT date_presentation, motif_refus FROM cheques
+        WHERE COALESCE(type_effet, 'cheque') = 'cheque'
+          AND statut_cheque NOT IN ('regle', 'irrecouvrables')
+          AND COALESCE(attestation, 0) = 0
+          AND COALESCE(date_presentation, '') != ''
+    """)
+    today = date.today()
+    cnp_a_reclamer = 0
+    preavis_bct_en_cours = 0
+    for row in r_bct:
+        if classify_motif_rejet(row.get("motif_refus"))["doc_type"] != "cnp":
+            continue
+        try:
+            dt_p = datetime.strptime(str(row["date_presentation"])[:10], "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        if today >= add_business_days(dt_p, 7):
+            cnp_a_reclamer += 1
+        else:
+            preavis_bct_en_cours += 1
+
     return {
         "traites_prescription_30j": int(r_tr[0]["n"]) if r_tr else 0,
         "cheques_prescription_30j": int(r_presc[0]["n"]) if r_presc else 0,
         "arp_non_regles": int(r_arp[0]["n"]) if r_arp else 0,
+        "cnp_a_reclamer": cnp_a_reclamer,
+        "preavis_bct_en_cours": preavis_bct_en_cours,
     }
 
 
@@ -1969,9 +2593,6 @@ def valider_remise_caisse(agent_nom: str, paiements_ids: list[int], notes: str =
             agent_nom=agent_nom,
         )
     return rid
-
-def list_remises_caisse() -> list[dict]:
-    return query("SELECT * FROM remises_caisse ORDER BY date_remise DESC, id DESC")
 
 def list_emplacements(actifs_uniquement: bool = False) -> list[dict]:
     """Liste les emplacements physiques paramétrés."""

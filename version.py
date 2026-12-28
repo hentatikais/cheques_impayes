@@ -5,7 +5,7 @@ from __future__ import annotations
 
 APP_ID = "ChequesImpayes"
 APP_NAME = "Gestion Chèques Impayés"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 # URL du dépôt GitHub utilisé par Velopack pour les mises à jour automatiques
 # Exemple : "https://github.com/<utilisateur>/cheques_impayes"

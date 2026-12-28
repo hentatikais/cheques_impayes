@@ -139,14 +139,57 @@ class PriorityCard(QFrame):
         btn_col = QVBoxLayout()
         btn_col.setSpacing(6)
         btn_call   = PrimaryButton("📞 Appeler")
+        btn_wa     = SecondaryButton("💬 WhatsApp")
         btn_detail = SecondaryButton("Détail →")
         btn_call.setFixedWidth(110)
+        btn_wa.setFixedWidth(110)
+        btn_wa.setStyleSheet(
+            "QPushButton{background:#E8F8F0;border:1px solid #A3DFC1;border-radius:6px;"
+            "color:#0F6E56;font-weight:600;padding:4px 8px;}"
+            "QPushButton:hover{background:#D1F2E2;}"
+        )
         btn_detail.setFixedWidth(110)
         btn_call.clicked.connect(lambda: self.call_clicked.emit(self._row))
+        btn_wa.clicked.connect(lambda: self._open_whatsapp_menu(btn_wa))
         btn_detail.clicked.connect(lambda: self.detail_clicked.emit(self._row))
         btn_col.addWidget(btn_call)
+        btn_col.addWidget(btn_wa)
         btn_col.addWidget(btn_detail)
         outer.addLayout(btn_col)
+
+    def _open_whatsapp_menu(self, anchor):
+        from PySide6.QtWidgets import QMenu, QApplication, QMessageBox
+        from PySide6.QtGui import QDesktopServices
+        from PySide6.QtCore import QUrl
+        from urllib.parse import quote
+        did = self._row.get("id")
+        if not did:
+            return
+
+        def _send(lang: str, mode: str):
+            try:
+                phone, msg = dao.build_relance_message(int(did), lang=lang)
+            except Exception as e:
+                QMessageBox.warning(self, "Relance", str(e))
+                return
+            if mode == "copy":
+                cb = QApplication.clipboard()
+                if cb is not None:
+                    cb.setText(msg)
+                QMessageBox.information(self, "Message copié", f"✅ Message ({lang.upper()}) copié.")
+            else:
+                if not phone:
+                    QMessageBox.warning(self, "Téléphone manquant", "Aucun numéro de téléphone enregistré.")
+                    return
+                QDesktopServices.openUrl(QUrl(f"https://wa.me/{phone}?text={quote(msg)}"))
+
+        menu = QMenu(self)
+        menu.addAction("💬 WhatsApp (Français)", lambda: _send("fr", "wa"))
+        menu.addAction("💬 WhatsApp (العربية)", lambda: _send("ar", "wa"))
+        menu.addSeparator()
+        menu.addAction("📋 Copier SMS (Français)", lambda: _send("fr", "copy"))
+        menu.addAction("📋 Copier SMS (العربية)", lambda: _send("ar", "copy"))
+        menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
 
 
 class WeightSlider(QWidget):

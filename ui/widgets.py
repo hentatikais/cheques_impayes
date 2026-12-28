@@ -60,31 +60,51 @@ class SectionTitle(QLabel):
 
 
 class KpiCard(QWidget):
+    clicked = Signal()
+
     def __init__(self, label: str, value: str = "—", sub: str = "",
                  color: str = "#1A1A2E", parent=None):
         super().__init__(parent)
+        self._clickable = False
         self.setStyleSheet("background:white;border-radius:10px;border:1px solid #E8E8EC;")
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setFixedHeight(100)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(145)
+        self.setFixedHeight(82)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(16, 14, 16, 14)
-        lay.setSpacing(4)
+        lay.setContentsMargins(12, 8, 12, 8)
+        lay.setSpacing(2)
         self._lbl = QLabel(label)
-        self._lbl.setFont(_F(9))
-        self._lbl.setStyleSheet("color:#888;")
+        self._lbl.setFont(_F(8))
+        self._lbl.setStyleSheet("color:#888;border:none;")
+        self._lbl.setMinimumWidth(0)
         self._val = QLabel(value)
-        self._val.setFont(_F(22,True))
-        self._val.setStyleSheet(f"color:{color};")
+        self._val.setFont(_F(15, True))
+        self._val.setStyleSheet(f"color:{color};border:none;")
+        self._val.setMinimumWidth(0)
         self._sub = QLabel(sub)
-        self._sub.setFont(_F(9))
-        self._sub.setStyleSheet("color:#AAA;")
+        self._sub.setFont(_F(8))
+        self._sub.setStyleSheet("color:#999;border:none;")
+        self._sub.setMinimumWidth(0)
         for w in (self._lbl, self._val, self._sub):
             lay.addWidget(w)
 
+    def set_clickable(self, enabled: bool = True, tooltip: str = ""):
+        self._clickable = enabled
+        self.setCursor(Qt.CursorShape.PointingHandCursor if enabled else Qt.CursorShape.ArrowCursor)
+        if tooltip:
+            self.setToolTip(tooltip)
+
+    def mousePressEvent(self, event):
+        if self._clickable and event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
+
     def update_value(self, value: str, sub: str = ""):
         self._val.setText(value)
+        self._val.setToolTip(value)
         if sub:
             self._sub.setText(sub)
+            self._sub.setToolTip(sub)
 
 
 class Card(QFrame):

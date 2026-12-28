@@ -88,6 +88,15 @@ class ChequesTab(QWidget):
         f_lay2.addWidget(QLabel("Classement:"))
         f_lay2.addWidget(self._cmb_order)
 
+        self._cmb_rejet = QComboBox()
+        self._cmb_rejet.addItem("Toutes pièces", None)
+        self._cmb_rejet.addItem("📄 CNP (ANR)", "cnp")
+        self._cmb_rejet.addItem("📎 Papillon de rejet", "papillon")
+        self._cmb_rejet.addItem("Autres / Non classés", "other")
+        self._cmb_rejet.currentIndexChanged.connect(self._on_filter_changed)
+        f_lay2.addWidget(QLabel("Rejet:"))
+        f_lay2.addWidget(self._cmb_rejet)
+
         btn_class_soc = SecondaryButton("📊 Classement par société")
         btn_class_soc.clicked.connect(self._open_classement_societes)
         f_lay2.addWidget(btn_class_soc)
@@ -139,18 +148,23 @@ class ChequesTab(QWidget):
         self._current_page = 0
         self.refresh()
 
-    def apply_quick_filter(self, type_effet: str = "", statut: str = ""):
-        """Applique un filtre rapide (ex. depuis le bandeau d'alertes du Tableau de bord)."""
+    def apply_quick_filter(self, type_effet: str = "", statut: str = "", rejet_type: str = ""):
+        """Applique un filtre rapide (ex. depuis le Tableau de bord)."""
         self._cmb_type.blockSignals(True)
         self._cmb_stat.blockSignals(True)
+        self._cmb_rejet.blockSignals(True)
         idx_t = self._cmb_type.findData(type_effet or None)
         if idx_t >= 0:
             self._cmb_type.setCurrentIndex(idx_t)
         idx_s = self._cmb_stat.findData(statut or None)
         if idx_s >= 0:
             self._cmb_stat.setCurrentIndex(idx_s)
+        idx_r = self._cmb_rejet.findData(rejet_type or None)
+        if idx_r >= 0:
+            self._cmb_rejet.setCurrentIndex(idx_r)
         self._cmb_type.blockSignals(False)
         self._cmb_stat.blockSignals(False)
+        self._cmb_rejet.blockSignals(False)
         self._current_page = 0
         self.refresh()
 
@@ -172,6 +186,7 @@ class ChequesTab(QWidget):
         t_eff  = self._cmb_type.currentData()
         soc_id = self._cmb_soc.currentData()
         order  = self._cmb_order.currentData()
+        rejet_type = self._cmb_rejet.currentData()
 
         # Construction de la clause WHERE
         where = "WHERE 1=1"
@@ -195,6 +210,8 @@ class ChequesTab(QWidget):
             else:
                 where += " AND c.societe_id = ?"
                 params.append(soc_id)
+        if rejet_type:
+            where += f" AND {dao.sql_rejet_type_clause('c.motif_refus', rejet_type)}"
 
         order_map = {
             "societe_asc": "CASE WHEN sc.nom IS NULL THEN 1 ELSE 0 END, sc.nom ASC, c.date_cheque DESC",
@@ -270,7 +287,13 @@ class ChequesTab(QWidget):
         c_id = row_data.get("id") if isinstance(row_data, dict) else row_data
         if not c_id: return
 
+        chq_obj = dao.get_cheque(int(c_id))
         menu = QMenu(self)
+        if chq_obj and chq_obj.get("statut_cheque") in ("regle", "partiellement"):
+            num = chq_obj.get("numero_cheque") or f"#{c_id}"
+            act_unpay = menu.addAction(f"↩️ Annuler le règlement (N° {num})")
+            act_unpay.triggered.connect(lambda: self._annuler_reglement_cheque(int(c_id), str(num)))
+            menu.addSeparator()
         act_edit = menu.addAction("✏️ Modifier le chèque")
         act_edit.triggered.connect(lambda: self._edit_cheque(c_id))
         act_att = menu.addAction("📜 Attestation de paiement (FR / AR)")
@@ -294,6 +317,22 @@ class ChequesTab(QWidget):
         if c_id is None:
             return
         self._edit_cheque(int(c_id))
+
+    def _annuler_reglement_cheque(self, cheque_id: int, num: str):
+        from PySide6.QtWidgets import QMessageBox
+        ret = QMessageBox.question(
+            self, "Annuler le règlement",
+            f"Remettre le titre N° {num} en statut impayé ?\n"
+            "Le paiement associé sera automatiquement ajusté (ou supprimé s'il ne concernait que ce titre).",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ret != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            dao.annuler_reglement_cheque(cheque_id)
+            self.refresh()
+        except Exception as e:
+            QMessageBox.critical(self, "Erreur", f"Impossible d'annuler le règlement :\n{e}")
 
     def _edit_cheque(self, cheque_id: int):
         from ui.dialogs.cheque_dialog import ChequeDialog
