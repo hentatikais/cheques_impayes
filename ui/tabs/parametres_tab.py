@@ -520,7 +520,7 @@ class SauvegardeTab(QWidget):
                 f"<b>Dossiers réglés avec chèques impayés :</b> {len(a['dos_regle_avec_imp'])}",
                 f"<b>Dossiers actifs sans chèque impayé :</b> {len(a['dos_actifs_sans_imp'])}",
                 f"<b>Écarts paiements vs chèques remboursés :</b> {len(a['ecarts_paiements'])}",
-                f"<b>Couples (N° chèque, Banque) en doublon :</b> {a['nb_doublons']}",
+                f"<b>Doublons (N° chèque + Banque + Débiteur) :</b> {a['nb_doublons']}",
                 f"<b>Anciens motifs Excel non standards :</b> {a['nb_legacy_motifs']} chèque(s)",
             ]
             self._lbl_audit_res.setText("<br>".join(lines))
@@ -774,7 +774,7 @@ class AuditLogTab(QWidget):
 
         self._cmb_act = QComboBox()
         self._cmb_act.addItem("Toutes les actions", None)
-        for act in ("PAIEMENT_AJOUT", "PAIEMENT_SUPPR", "REMISE_CAISSE", "CHEQUE_MODIF", "CERTIFICAT_DELIVRE", "TRAITE_PROCEDURE", "CHEQUE_SUPPR", "DOSSIER_SUPPR", "AUDIT_CORRECTION"):
+        for act in ("PAIEMENT_AJOUT", "PAIEMENT_SUPPR", "REMISE_CAISSE", "CHEQUE_MODIF", "CERTIFICAT_DELIVRE", "TRAITE_PROCEDURE", "CHEQUE_SUPPR", "DOSSIER_SUPPR", "AUDIT_CORRECTION", "INVENTAIRE", "SORTIE_SIGNATURE", "WORKFLOW_ETAPE"):
             self._cmb_act.addItem(act, act)
         self._cmb_act.currentIndexChanged.connect(self.refresh)
         bar.addWidget(self._cmb_act)

@@ -22,6 +22,121 @@ from ui.dialogs.action_dialog import ActionDialog
 from ui.dialogs.solder_dialog import SolderDialog
 
 
+def open_sortie_signature_dialog(parent, cheque_id: int) -> bool:
+    """Dialogue rapide pour sortir un chèque en vue de la signature/légalisation du certificat."""
+    from PySide6.QtWidgets import QDialog, QVBoxLayout, QFormLayout, QLineEdit, QHBoxLayout, QMessageBox
+    chq = dao.get_cheque(cheque_id)
+    if not chq:
+        return False
+    dlg = QDialog(parent)
+    dlg.setWindowTitle(f"✍️ Sortie pour signature certificat — Chèque N° {chq.get('numero_cheque','')}")
+    dlg.setMinimumWidth(440)
+    lay = QVBoxLayout(dlg)
+    lay.setSpacing(12)
+    lay.setContentsMargins(18, 16, 18, 16)
+
+    form = QFormLayout()
+    form.setSpacing(10)
+    inp_porteur = QLineEdit()
+    inp_porteur.setPlaceholderText("Ex: Gérant, Coursier, Municipalité, Notaire…")
+    inp_porteur.setFixedHeight(32)
+    inp_notes = QLineEdit()
+    inp_notes.setPlaceholderText("Note / motif complémentaire (optionnel)")
+    inp_notes.setFixedHeight(32)
+    form.addRow("Empl. actuel :", QLabel(str(chq.get("emplacement_physique") or "Bureau")))
+    form.addRow("Porteur / Dest. :", inp_porteur)
+    form.addRow("Notes :", inp_notes)
+    lay.addLayout(form)
+
+    btns = QHBoxLayout()
+    btns.addStretch()
+    b_cancel = SecondaryButton("Annuler")
+    b_cancel.clicked.connect(dlg.reject)
+    b_ok = PrimaryButton("Enregistrer la sortie")
+    btns.addWidget(b_cancel)
+    btns.addWidget(b_ok)
+    lay.addLayout(btns)
+
+    def _save():
+        try:
+            dao.sortir_cheque_signature(cheque_id, porteur=inp_porteur.text(), notes=inp_notes.text())
+            dlg.accept()
+        except Exception as e:
+            QMessageBox.warning(dlg, "Sortie signature", str(e))
+
+    b_ok.clicked.connect(_save)
+    return dlg.exec() == QDialog.DialogCode.Accepted
+
+
+def open_retour_signature_dialog(parent, cheque_id: int) -> bool:
+    """Dialogue rapide pour enregistrer le retour physique d'un chèque sorti pour signature."""
+    from PySide6.QtWidgets import (
+        QDialog, QVBoxLayout, QFormLayout, QComboBox, QCheckBox, QLineEdit, QHBoxLayout, QMessageBox
+    )
+    chq = dao.get_cheque(cheque_id)
+    if not chq:
+        return False
+    active = dao.get_sortie_signature_active(cheque_id)
+    orig = (active.get("emplacement_depart") if active else "") or "Bureau"
+
+    dlg = QDialog(parent)
+    dlg.setWindowTitle(f"↩️ Retour signature certificat — Chèque N° {chq.get('numero_cheque','')}")
+    dlg.setMinimumWidth(440)
+    lay = QVBoxLayout(dlg)
+    lay.setSpacing(12)
+    lay.setContentsMargins(18, 16, 18, 16)
+
+    form = QFormLayout()
+    form.setSpacing(10)
+    if active:
+        form.addRow(
+            "Sorti le :",
+            QLabel(f"{str(active.get('date_sortie',''))[:10]}  ·  Porteur : {active.get('porteur') or '—'}"),
+        )
+    cmb_dest = QComboBox()
+    cmb_dest.setFixedHeight(32)
+    empls = [e["nom"] for e in dao.list_emplacements(actifs_uniquement=True) if e["nom"] != dao.EMPL_SORTIE_SIGNATURE]
+    if orig not in empls:
+        empls.insert(0, orig)
+    cmb_dest.addItems(empls)
+    cmb_dest.setCurrentText(orig)
+
+    chk_cert = QCheckBox("Marquer le certificat de paiement comme délivré")
+    chk_cert.setChecked(True)
+    inp_notes = QLineEdit()
+    inp_notes.setPlaceholderText("Note retour (optionnel)")
+    inp_notes.setFixedHeight(32)
+
+    form.addRow("Replacer à :", cmb_dest)
+    form.addRow("", chk_cert)
+    form.addRow("Notes :", inp_notes)
+    lay.addLayout(form)
+
+    btns = QHBoxLayout()
+    btns.addStretch()
+    b_cancel = SecondaryButton("Annuler")
+    b_cancel.clicked.connect(dlg.reject)
+    b_ok = PrimaryButton("Enregistrer le retour")
+    btns.addWidget(b_cancel)
+    btns.addWidget(b_ok)
+    lay.addLayout(btns)
+
+    def _save():
+        try:
+            dao.retourner_cheque_signature(
+                cheque_id,
+                emplacement_retour=cmb_dest.currentText(),
+                marquer_certificat=chk_cert.isChecked(),
+                notes=inp_notes.text(),
+            )
+            dlg.accept()
+        except Exception as e:
+            QMessageBox.warning(dlg, "Retour signature", str(e))
+
+    b_ok.clicked.connect(_save)
+    return dlg.exec() == QDialog.DialogCode.Accepted
+
+
 class DetailDialog(QDialog):
     def __init__(self, dossier_id: int, parent=None, dossier_ids: list[int] | None = None):
         super().__init__(parent)
@@ -109,6 +224,33 @@ class DetailDialog(QDialog):
             self._k[key] = w
             kpi_row.addWidget(w,1)
         outer.addLayout(kpi_row)
+
+        # ── Barre de workflow guidé ──────────────────────────────────────
+        self._wf_bar = QFrame()
+        self._wf_bar.setStyleSheet(
+            "QFrame{background:white;border-radius:8px;border:1px solid #DDE3ED;margin:8px 20px 0 20px;}"
+        )
+        wfl = QHBoxLayout(self._wf_bar)
+        wfl.setContentsMargins(12, 6, 12, 6)
+        wfl.setSpacing(8)
+        self._wf_steps_lbl = QLabel("")
+        self._wf_steps_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self._wf_steps_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse)
+        self._wf_steps_lbl.setOpenExternalLinks(False)
+        self._wf_steps_lbl.setToolTip("Cliquez sur n'importe quelle étape pour y passer directement")
+        self._wf_steps_lbl.linkActivated.connect(self._on_workflow_step_clicked)
+        self._wf_steps_lbl.setStyleSheet("font-size:8.5pt;border:none;background:transparent;")
+        self._wf_rec_lbl = QLabel("")
+        self._wf_rec_lbl.setWordWrap(True)
+        self._wf_rec_lbl.setStyleSheet("font-size:8.5pt;color:#555;border:none;background:transparent;")
+        self._btn_wf_next = PrimaryButton("▶️ Étape suivante")
+        self._btn_wf_next.setFixedHeight(28)
+        self._btn_wf_next.clicked.connect(self._execute_workflow_step)
+        wfl.addWidget(self._wf_steps_lbl)
+        wfl.addWidget(self._wf_rec_lbl, 1)
+        wfl.addWidget(self._btn_wf_next)
+        self._wf_rec: dict = {}
+        outer.addWidget(self._wf_bar)
 
         # Onglets
         tabs = QTabWidget()
@@ -260,10 +402,14 @@ class DetailDialog(QDialog):
         fl.addWidget(self._cmb_nav_scope)
         
         fl.addStretch()
-        btn_pap = SecondaryButton("📎 Courrier Papillon (PDF)")
-        btn_pap.setToolTip("Générer un avis de régularisation pour vice de forme (Papillon de rejet)")
-        btn_pap.clicked.connect(self._export_courrier_papillon)
-        fl.addWidget(btn_pap)
+        self._btn_courriers = SecondaryButton("📨 Courriers (Aperçu A4) ▾")
+        self._btn_courriers.setStyleSheet(
+            "QPushButton{background:#EBF5FB;border:1px solid #B5D4F4;border-radius:6px;"
+            "padding:4px 12px;color:#185FA5;font-weight:600;}"
+            "QPushButton:hover{background:#D6EAF8;}"
+        )
+        self._btn_courriers.clicked.connect(self._open_courriers_menu)
+        fl.addWidget(self._btn_courriers)
 
         self._btn_wa = SecondaryButton("💬 WhatsApp / SMS")
         self._btn_wa.setStyleSheet(
@@ -427,6 +573,14 @@ class DetailDialog(QDialog):
                 total += mt_val
 
         self._tbl_chq.setSortingEnabled(True)
+
+        self._has_papillon = any(
+            c.get("statut_cheque") not in ("regle", "irrecouvrables")
+            and (c.get("type_effet") or "cheque").strip().lower() == "cheque"
+            and dao.classify_motif_rejet(c.get("motif_refus"))["doc_type"] == "papillon"
+            for c in cheques
+        )
+        self._load_workflow_bar()
 
         nb_impaye = sum(1 for c in cheques if c.get("statut_cheque") != "regle")
         nb_arp    = sum(1 for c in cheques if c.get("arp_recue") and c.get("statut_cheque") != "regle")
@@ -942,7 +1096,7 @@ class DetailDialog(QDialog):
 
         # Lire le statut et le type du titre
         rows = dao.query(
-            "SELECT statut_cheque, arp_recue, numero_cheque, is_src, COALESCE(type_effet,'cheque') AS type_effet "
+            "SELECT statut_cheque, arp_recue, numero_cheque, is_src, emplacement_physique, COALESCE(type_effet,'cheque') AS type_effet "
             "FROM cheques WHERE id=?",
             (cheque_id,),
         )
@@ -995,6 +1149,15 @@ class DetailDialog(QDialog):
 
         act_cert = menu.addAction("✅  Certificat de paiement (cette traite)…" if is_traite else "✅  Certificat de paiement (ce chèque)…")
         act_cert.triggered.connect(lambda: self._edit_certificat(cheque_id))
+
+        if not is_traite:
+            sig_active = dao.get_sortie_signature_active(cheque_id)
+            if sig_active or chq.get("emplacement_physique") == dao.EMPL_SORTIE_SIGNATURE:
+                act_sig = menu.addAction("↩️  Enregistrer retour (signature certificat)…")
+                act_sig.triggered.connect(lambda: self._retour_signature_cheque(cheque_id))
+            else:
+                act_sig = menu.addAction("✍️  Sortir pour signature certificat…")
+                act_sig.triggered.connect(lambda: self._sortir_signature_cheque(cheque_id))
 
         act_del = menu.addAction(f"🗑  Supprimer la traite N° {num}" if is_traite else f"🗑  Supprimer le chèque N° {num}")
         act_del.triggered.connect(lambda: self._delete_cheque(cheque_id))
@@ -1330,22 +1493,190 @@ class DetailDialog(QDialog):
         except Exception as e:
             QMessageBox.critical(self, "Erreur Impression", f"Impossible de générer ou d'imprimer la quittance :\n{e}")
 
-    def _export_courrier_papillon(self):
-        from PySide6.QtWidgets import QFileDialog
+    def _load_workflow_bar(self):
+        try:
+            rec = dao.get_workflow_recommendation(self._did)
+        except Exception:
+            self._wf_bar.setVisible(False)
+            return
+        self._wf_rec = rec
+        self._wf_bar.setVisible(True)
+        cur_idx = int(rec.get("stage_index", 0))
+        pills = []
+        for idx, (code, label) in enumerate(dao.WORKFLOW_STEPS):
+            if idx < cur_idx:
+                pills.append(
+                    f"<a href='{code}' style='color:#0F6E56;text-decoration:none;'>✓ {label}</a>"
+                )
+            elif idx == cur_idx:
+                pills.append(
+                    f"<span style='background:#0F6E56;color:white;padding:1px 6px;border-radius:4px;font-weight:700;'>{label}</span>"
+                )
+            else:
+                pills.append(
+                    f"<a href='{code}' style='color:#666;text-decoration:none;'>{label}</a>"
+                )
+        self._wf_steps_lbl.setText(" &rarr; ".join(pills))
+
+        icon = "🚨" if rec.get("is_urgent") else "💡"
+        self._wf_rec_lbl.setText(f"{icon} <b>{rec.get('title', '')}</b> — {rec.get('reason', '')}")
+        btn_lbl = rec.get("button_label") or ""
+        self._btn_wf_next.setVisible(bool(btn_lbl))
+        if btn_lbl:
+            self._btn_wf_next.setText(btn_lbl)
+
+    def _on_workflow_step_clicked(self, code: str):
+        """Permet de sauter directement vers n'importe quelle étape de la barre de workflow."""
+        if code == "regle":
+            self._solder_dossier()
+            return
+
+        if code == "amiable_src":
+            from PySide6.QtWidgets import QMenu
+            from PySide6.QtGui import QCursor
+            menu = QMenu(self)
+            menu.addAction("🤝  Passer en Accord amiable", lambda: self._jump_workflow_statut("amiable", "Accord amiable"))
+            menu.addAction("💼  Passer en Recouvrement (SRC)", lambda: self._jump_workflow_statut("recouvrement", "Passage SRC"))
+            menu.exec(QCursor.pos())
+            return
+
+        step_meta = {
+            "impaye":     ("impaye",     "Retour impayé"),
+            "relance1":   ("relance1",   "Appel téléphonique"),
+            "mdm":        ("mdm",        "Mise en demeure (MDM)"),
+            "judiciaire": ("judiciaire", "Jugement / Injonction"),
+        }
+        if code in step_meta:
+            st, act = step_meta[code]
+            self._jump_workflow_statut(st, act)
+
+    def _jump_workflow_statut(self, target_statut: str, action_type: str):
+        dos = dao.get_dossier(self._did)
+        if not dos or dos.get("statut") == target_statut:
+            return
+        rep = QMessageBox.question(
+            self, "Changer d'étape du workflow",
+            f"Passer directement le dossier de « {dos.get('statut')} » à « {target_statut} » ?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if rep != QMessageBox.StandardButton.Yes:
+            return
+        dao.advance_workflow_step(
+            self._did,
+            next_statut=target_statut,
+            action_type=action_type,
+            notes=f"Saut d'étape manuel → {target_statut}",
+            next_days=7,
+        )
+        self._load()
+        self._refresh_parent()
+
+    def _execute_workflow_step(self):
+        rec = self._wf_rec or {}
+        code = rec.get("action_code") or ""
+        if not code:
+            return
+        # 1. Ouvrir le courrier / outil associé à l'étape recommandée
+        if code == "papillon":
+            self._export_courrier_papillon()
+        elif code == "whatsapp":
+            self._open_relance_whatsapp_menu()
+        elif code == "mdm_traite":
+            self._export_mdm_traite()
+        elif code in ("mdm_cheque", "protocole", "huissier", "avocat", "banque_cnp", "banque_arp"):
+            self._preview_courrier(code, rec.get("title") or "Courrier")
+
+        # 2. Proposer d'enregistrer l'avancement du workflow
+        next_st = rec.get("next_statut") or ""
+        act_type = rec.get("action_type") or ""
+        if next_st or act_type:
+            rep = QMessageBox.question(
+                self, "Valider l'étape du workflow",
+                f"Enregistrer cette étape dans le dossier ?\n\n"
+                f"• Nouveau statut : {next_st or 'inchangé'}\n"
+                f"• Action journalisée : {act_type or '—'}\n"
+                f"• Prochaine relance planifiée dans {rec.get('next_days', 7)} jour(s)",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if rep == QMessageBox.StandardButton.Yes:
+                dao.advance_workflow_step(
+                    self._did,
+                    next_statut=next_st,
+                    action_type=act_type,
+                    notes=rec.get("title") or "",
+                    next_days=int(rec.get("next_days") or 7),
+                )
+                self._load()
+                self._refresh_parent()
+
+    def _open_courriers_menu(self):
+        from PySide6.QtWidgets import QMenu
+        menu = QMenu(self)
+        m_deb = menu.addMenu("👤  Débiteur")
+        m_deb.addAction("⚠️  Mise en demeure — Chèque impayé (CNP)", lambda: self._preview_courrier("mdm_cheque", "Mise en demeure Chèque"))
+        act_pap = m_deb.addAction("📎  Avis de régularisation — Papillon de rejet")
+        act_pap.setEnabled(bool(getattr(self, "_has_papillon", False)))
+        act_pap.triggered.connect(self._export_courrier_papillon)
+        m_deb.addAction("🤝  Protocole d'accord amiable / Échéancier", lambda: self._preview_courrier("protocole", "Protocole d'accord amiable"))
+
+        m_huis = menu.addMenu("⚖️  Huissier notaire")
+        m_huis.addAction("📜  Réquisition : Signification / Sommation / Protêt", lambda: self._preview_courrier("huissier", "Réquisition Huissier Notaire"))
+
+        m_avo = menu.addMenu("👨‍⚖️  Avocat")
+        m_avo.addAction("📁  Transmission dossier & Bordereau de pièces", lambda: self._preview_courrier("avocat", "Transmission Avocat"))
+
+        m_bq = menu.addMenu("🏦  Banque")
+        m_bq.addAction("📄  Demande de délivrance CNP (ANR) — Préavis BCT", lambda: self._preview_courrier("banque_cnp", "Demande CNP Banque"))
+        m_bq.addAction("🏦  Suivi ARP / Encaissement / Restitution", lambda: self._preview_courrier("banque_arp", "Courrier Banque ARP"))
+
+        menu.exec(self._btn_courriers.mapToGlobal(self._btn_courriers.rect().bottomLeft()))
+
+    def _preview_courrier(self, kind: str, label: str):
+        from reports import courriers_generator as cg
+        from reports.attestation_generator import print_preview_attestation
+        builders = {
+            "mdm_cheque": cg.build_mdm_cheque_html,
+            "protocole":  cg.build_protocole_amiable_html,
+            "huissier":   cg.build_demande_huissier_html,
+            "avocat":     cg.build_transmission_avocat_html,
+            "banque_cnp": cg.build_demande_banque_cnp_html,
+            "banque_arp": cg.build_demande_banque_arp_html,
+        }
+        fn = builders.get(kind)
+        if not fn:
+            return
         dos = dao.get_dossier(self._did)
         num = (dos.get("numero_dossier") if dos else str(self._did)) or str(self._did)
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Enregistrer le courrier de régularisation",
-            f"Regularisation_Papillon_{num}.pdf", "Fichiers PDF (*.pdf)"
-        )
-        if not path:
-            return
         try:
-            from reports.pdf_generator import courrier_regularisation_papillon
-            courrier_regularisation_papillon(self._did, path)
-            QMessageBox.information(self, "PDF généré", f"✅ Courrier de régularisation enregistré :\n{path}")
+            html = fn(self._did)
+            print_preview_attestation(self, html, title=f"Aperçu — {label} ({num})")
         except Exception as e:
-            QMessageBox.critical(self, "Erreur PDF", str(e))
+            QMessageBox.information(self, label, str(e))
+
+    def _export_courrier_papillon(self):
+        pap_chqs = [
+            c for c in dao.list_cheques(self._did)
+            if c.get("statut_cheque") not in ("regle", "irrecouvrables")
+            and (c.get("type_effet") or "cheque").strip().lower() == "cheque"
+            and dao.classify_motif_rejet(c.get("motif_refus"))["doc_type"] == "papillon"
+        ]
+        if not pap_chqs:
+            QMessageBox.information(
+                self, "Courrier Papillon",
+                "Ce dossier ne contient aucun chèque impayé avec un motif « Papillon de rejet » (vice de forme)."
+            )
+            return
+        dos = dao.get_dossier(self._did)
+        num = (dos.get("numero_dossier") if dos else str(self._did)) or str(self._did)
+        try:
+            from reports.pdf_generator import build_courrier_papillon_html
+            from reports.attestation_generator import print_preview_attestation
+            html = build_courrier_papillon_html(self._did)
+            print_preview_attestation(
+                self, html, title=f"Aperçu — Avis de régularisation Papillon ({num})"
+            )
+        except Exception as e:
+            QMessageBox.critical(self, "Erreur Aperçu", str(e))
 
     def _open_relance_whatsapp_menu(self):
         from PySide6.QtWidgets import QMenu, QApplication
@@ -1381,6 +1712,16 @@ class DetailDialog(QDialog):
         menu.addAction("📋 Copier SMS / Message (Français)", lambda: _send("fr", "copy"))
         menu.addAction("📋 Copier SMS / Message (العربية)", lambda: _send("ar", "copy"))
         menu.exec(self._btn_wa.mapToGlobal(self._btn_wa.rect().bottomLeft()))
+
+    def _sortir_signature_cheque(self, cheque_id: int):
+        if open_sortie_signature_dialog(self, cheque_id):
+            self._load()
+            self._refresh_parent()
+
+    def _retour_signature_cheque(self, cheque_id: int):
+        if open_retour_signature_dialog(self, cheque_id):
+            self._load()
+            self._refresh_parent()
 
     def _annuler_reglement_cheque(self, cheque_id: int, num: str):
         ret = QMessageBox.question(

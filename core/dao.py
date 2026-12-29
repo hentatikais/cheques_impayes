@@ -242,12 +242,18 @@ def legal_info_effet(chq: dict) -> dict:
 
     # Chèque (Code de commerce + Loi n° 2024-41 + CPP + COC)
     is_post_loi = bool(dt_em_str and dt_em_str >= loi_date_str)
+    loi_date_fr = f"{loi_date_str[8:10]}/{loi_date_str[5:7]}/{loi_date_str[:4]}" if len(loi_date_str) >= 10 else loi_date_str
+    loi_badge = (
+        f"Nouveau chèque (Loi 2024-41 · ≥ {loi_date_fr})"
+        if is_post_loi
+        else f"Ancien chèque (< {loi_date_fr})"
+    )
     deja_verse = bool(chq.get("attestation") or dt_pr is not None)
     base_int = dt_pr or dt_em
     if deja_verse:
         base_presc = dt_pr or dt_em
-        if is_post_loi and montant <= seuil_penal:
-            duree_j = 5475  # 15 ans action civile (art. 402 COC)
+        if montant <= seuil_penal:
+            duree_j = 5475  # 15 ans action civile (art. 402 COC — dépénalisé ≤ 5 000 DT)
             article = "Art. 398 al. 3 C.com / art. 402 COC (15 ans — action civile)"
         else:
             duree_j = 1095  # 3 ans action pénale (art. 5 CPP)
@@ -263,7 +269,7 @@ def legal_info_effet(chq: dict) -> dict:
         regime_label = f"Dépasse le plafond légal de {plafond_dt:,.0f} DT (Loi 2024-41)".replace(",", " ")
     elif not is_post_loi and montant > plafond_dt:
         regime = "ancien_cheque"
-        regime_label = f"Chèque antérieur au {loi_date_str} (> {plafond_dt:,.0f} DT autorisé)".replace(",", " ")
+        regime_label = f"Ancien chèque > {plafond_dt:,.0f} DT autorisé · Régime pénal / conciliation".replace(",", " ")
     elif montant <= seuil_penal:
         regime = "civil_loi_2024"
         regime_label = f"Recours civil uniquement (≤ {seuil_penal:,.0f} DT — Loi 2024-41)".replace(",", " ")
@@ -281,6 +287,8 @@ def legal_info_effet(chq: dict) -> dict:
 
     return {
         "type_effet": "cheque",
+        "is_post_loi": is_post_loi,
+        "loi_badge": loi_badge,
         "regime": regime,
         "regime_label": regime_label,
         "alerte_plafond": alerte_plafond,
@@ -1603,16 +1611,35 @@ def find_duplicate_cheque(
     banque: str = "",
     exclude_id: int | None = None,
     type_effet: str = "cheque",
+    dossier_id: int | None = None,
+    debiteur_id: int | None = None,
+    raison_sociale: str = "",
 ) -> list[dict]:
-    """Recherche des effets existants ayant le même numéro (et même banque si renseignée)."""
+    """Recherche des effets existants ayant le même numéro, la même banque
+    et le même débiteur (par `debiteur_id`, `dossier_id` ou `raison_sociale`).
+    """
     num = normalize_numero_cheque(numero_cheque, type_effet=type_effet)
     if not num:
         return []
-    where = ["c.numero_cheque = ?"]
-    params: list = [num]
-    if (banque or "").strip():
-        where.append("LOWER(TRIM(COALESCE(c.banque,''))) = LOWER(TRIM(?))")
-        params.append(banque.strip())
+    if debiteur_id is None and dossier_id is not None:
+        r_d = query("SELECT debiteur_id FROM dossiers WHERE id=?", (dossier_id,))
+        if r_d:
+            debiteur_id = r_d[0].get("debiteur_id")
+
+    where = ["c.numero_cheque = ?", "LOWER(TRIM(COALESCE(c.banque,''))) = LOWER(TRIM(?))"]
+    params: list = [num, (banque or "").strip()]
+
+    rs = (raison_sociale or "").strip()
+    if debiteur_id is not None and rs:
+        where.append("(d.debiteur_id = ? OR LOWER(TRIM(COALESCE(de.raison_sociale,''))) = LOWER(TRIM(?)))")
+        params.extend([debiteur_id, rs])
+    elif debiteur_id is not None:
+        where.append("d.debiteur_id = ?")
+        params.append(debiteur_id)
+    elif rs:
+        where.append("LOWER(TRIM(COALESCE(de.raison_sociale,''))) = LOWER(TRIM(?))")
+        params.append(rs)
+
     if exclude_id is not None:
         where.append("c.id != ?")
         params.append(exclude_id)
@@ -1692,9 +1719,13 @@ def run_db_audit() -> dict:
            WHERE ABS(COALESCE(pay.s,0) - COALESCE(chq.s,0)) > 0.01"""
     )
     doublons = query(
-        """SELECT numero_cheque, banque, COUNT(*) AS n
-           FROM cheques WHERE TRIM(COALESCE(numero_cheque,'')) != ''
-           GROUP BY numero_cheque, banque HAVING n > 1"""
+        """SELECT c.numero_cheque, LOWER(TRIM(COALESCE(c.banque,''))) AS bq,
+                  LOWER(TRIM(COALESCE(de.raison_sociale,''))) AS deb, COUNT(*) AS n
+           FROM cheques c
+           JOIN dossiers d ON c.dossier_id = d.id
+           JOIN debiteurs de ON d.debiteur_id = de.id
+           WHERE TRIM(COALESCE(c.numero_cheque,'')) != ''
+           GROUP BY c.numero_cheque, bq, deb HAVING n > 1"""
     )
     legacy_motifs = preview_legacy_motifs()
     return {
@@ -2193,13 +2224,900 @@ def dashboard_alerts() -> dict:
         else:
             preavis_bct_en_cours += 1
 
+    # Sorties pour signature certificat non revenues depuis > 3 jours
+    r_sig = query("""
+        SELECT COUNT(*) AS n FROM mouvements_cheques
+        WHERE type_mouvement = 'sortie_signature'
+          AND statut = 'en_cours'
+          AND (julianday('now') - julianday(substr(date_sortie, 1, 10))) >= 3
+    """)
+
     return {
         "traites_prescription_30j": int(r_tr[0]["n"]) if r_tr else 0,
         "cheques_prescription_30j": int(r_presc[0]["n"]) if r_presc else 0,
         "arp_non_regles": int(r_arp[0]["n"]) if r_arp else 0,
         "cnp_a_reclamer": cnp_a_reclamer,
         "preavis_bct_en_cours": preavis_bct_en_cours,
+        "sorties_signature_retard": int(r_sig[0]["n"]) if r_sig else 0,
     }
+
+
+def list_alert_cheques() -> list[dict]:
+    """Retourne la liste détaillée de tous les titres déclenchant une alerte prioritaire."""
+    alerts: list[dict] = []
+    today = date.today()
+
+    # 1. Préavis BCT (7 jours ouvrables après présentation, motif CNP, attestation=0)
+    r_bct = query("""
+        SELECT c.id AS cheque_id, c.dossier_id, d.numero_dossier, de.raison_sociale, de.telephone,
+               c.numero_cheque, c.banque, c.montant, c.date_presentation, c.motif_refus
+        FROM cheques c
+        JOIN dossiers d ON c.dossier_id = d.id
+        JOIN debiteurs de ON d.debiteur_id = de.id
+        WHERE COALESCE(c.type_effet, 'cheque') = 'cheque'
+          AND c.statut_cheque NOT IN ('regle', 'irrecouvrables')
+          AND COALESCE(c.attestation, 0) = 0
+          AND COALESCE(c.date_presentation, '') != ''
+        ORDER BY c.date_presentation ASC
+    """)
+    for row in r_bct:
+        if classify_motif_rejet(row.get("motif_refus"))["doc_type"] != "cnp":
+            continue
+        try:
+            dt_p = datetime.strptime(str(row["date_presentation"])[:10], "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        fin = add_business_days(dt_p, 7)
+        if today >= fin:
+            alerts.append({
+                **row,
+                "alerte_code": "cnp_a_reclamer",
+                "alerte_label": "🏦 CNP à réclamer (préavis BCT expiré)",
+                "date_ref": str(row["date_presentation"])[:10],
+                "detail": f"Fin préavis BCT : {fin.strftime('%d/%m/%Y')}",
+            })
+        else:
+            alerts.append({
+                **row,
+                "alerte_code": "preavis_bct_en_cours",
+                "alerte_label": "⏱️ Préavis BCT en cours (7 j ouvr.)",
+                "date_ref": str(row["date_presentation"])[:10],
+                "detail": f"Échéance préavis : {fin.strftime('%d/%m/%Y')}",
+            })
+
+    # 2. Traites proches de la prescription (< 30 j)
+    r_tr = query("""
+        SELECT c.id AS cheque_id, c.dossier_id, d.numero_dossier, de.raison_sociale, de.telephone,
+               c.numero_cheque, c.banque, c.montant,
+               COALESCE(NULLIF(c.date_echeance, ''), c.date_cheque) AS date_ref
+        FROM cheques c
+        JOIN dossiers d ON c.dossier_id = d.id
+        JOIN debiteurs de ON d.debiteur_id = de.id
+        WHERE COALESCE(c.type_effet, 'cheque') = 'traite'
+          AND c.statut_cheque NOT IN ('regle', 'irrecouvrables')
+          AND COALESCE(NULLIF(c.date_echeance, ''), c.date_cheque, '') != ''
+          AND (
+            (COALESCE(c.acceptee, 1) = 1 AND (julianday('now') - julianday(COALESCE(NULLIF(c.date_echeance, ''), c.date_cheque))) BETWEEN 1065 AND 1095)
+            OR
+            (COALESCE(c.acceptee, 1) = 0 AND (julianday('now') - julianday(COALESCE(NULLIF(c.date_echeance, ''), c.date_cheque))) BETWEEN 335 AND 365)
+          )
+    """)
+    for row in r_tr:
+        alerts.append({
+            **row,
+            "alerte_code": "traites_prescription_30j",
+            "alerte_label": "📄 Traite — prescription < 30 j",
+            "detail": "Art. 335 C.com",
+        })
+
+    # 3. Chèques > 5 000 DT proches de la prescription pénale (< 30 j)
+    r_pr = query("""
+        SELECT c.id AS cheque_id, c.dossier_id, d.numero_dossier, de.raison_sociale, de.telephone,
+               c.numero_cheque, c.banque, c.montant,
+               COALESCE(NULLIF(c.date_presentation, ''), c.date_cheque) AS date_ref
+        FROM cheques c
+        JOIN dossiers d ON c.dossier_id = d.id
+        JOIN debiteurs de ON d.debiteur_id = de.id
+        WHERE COALESCE(c.type_effet, 'cheque') = 'cheque'
+          AND c.statut_cheque NOT IN ('regle', 'irrecouvrables')
+          AND c.montant > 5000
+          AND COALESCE(NULLIF(c.date_presentation, ''), c.date_cheque, '') != ''
+          AND (julianday('now') - julianday(COALESCE(NULLIF(c.date_presentation, ''), c.date_cheque))) BETWEEN 1065 AND 1095
+    """)
+    for row in r_pr:
+        alerts.append({
+            **row,
+            "alerte_code": "cheques_prescription_30j",
+            "alerte_label": "⏳ Chèque > 5 000 DT — prescription < 30 j",
+            "detail": "Art. 5 CPP (3 ans pénal)",
+        })
+
+    # 4. Titres avec ARP reçue non encore encaissés
+    r_arp = query("""
+        SELECT c.id AS cheque_id, c.dossier_id, d.numero_dossier, de.raison_sociale, de.telephone,
+               c.numero_cheque, c.banque, c.montant,
+               COALESCE(NULLIF(c.arp_date, ''), c.date_cheque) AS date_ref
+        FROM cheques c
+        JOIN dossiers d ON c.dossier_id = d.id
+        JOIN debiteurs de ON d.debiteur_id = de.id
+        WHERE COALESCE(c.arp_recue, 0) = 1
+          AND c.statut_cheque NOT IN ('regle', 'irrecouvrables')
+    """)
+    for row in r_arp:
+        alerts.append({
+            **row,
+            "alerte_code": "arp_non_regles",
+            "alerte_label": "📩 ARP reçue non encaissée",
+            "detail": "Encaissement en attente",
+        })
+
+    # 5. Chèques sortis pour signature certificat depuis >= 3 jours
+    r_sig_rows = query("""
+        SELECT m.cheque_id, m.dossier_id, d.numero_dossier, de.raison_sociale, de.telephone,
+               c.numero_cheque, c.banque, c.montant,
+               substr(m.date_sortie, 1, 10) AS date_ref,
+               m.porteur, m.emplacement_depart,
+               CAST(julianday('now') - julianday(substr(m.date_sortie, 1, 10)) AS INTEGER) AS jours
+        FROM mouvements_cheques m
+        JOIN cheques c ON m.cheque_id = c.id
+        JOIN dossiers d ON m.dossier_id = d.id
+        JOIN debiteurs de ON d.debiteur_id = de.id
+        WHERE m.type_mouvement = 'sortie_signature'
+          AND m.statut = 'en_cours'
+          AND (julianday('now') - julianday(substr(m.date_sortie, 1, 10))) >= 3
+        ORDER BY m.date_sortie ASC
+    """)
+    for row in r_sig_rows:
+        port = row.get("porteur") or "Non précisé"
+        j = int(row.get("jours") or 0)
+        alerts.append({
+            **row,
+            "alerte_code": "sortie_signature_retard",
+            "alerte_label": f"✍️ Sortie signature certificat ({j} j)",
+            "detail": f"Porteur : {port} · Origine : {row.get('emplacement_depart') or 'Bureau'}",
+        })
+
+    return alerts
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# SORTIE / RETOUR CHÈQUE POUR SIGNATURE CERTIFICAT
+# ═════════════════════════════════════════════════════════════════════════════
+
+EMPL_SORTIE_SIGNATURE = "Sortie — Signature certificat"
+
+
+def get_sortie_signature_active(cheque_id: int) -> dict | None:
+    r = query(
+        """SELECT * FROM mouvements_cheques
+           WHERE cheque_id = ? AND type_mouvement = 'sortie_signature' AND statut = 'en_cours'
+           ORDER BY id DESC LIMIT 1""",
+        (cheque_id,),
+    )
+    return r[0] if r else None
+
+
+def list_sorties_signature_en_cours() -> list[dict]:
+    return query(
+        """SELECT m.*, c.numero_cheque, c.banque, c.montant,
+                  d.numero_dossier, de.raison_sociale
+           FROM mouvements_cheques m
+           JOIN cheques c ON m.cheque_id = c.id
+           JOIN dossiers d ON m.dossier_id = d.id
+           JOIN debiteurs de ON d.debiteur_id = de.id
+           WHERE m.type_mouvement = 'sortie_signature' AND m.statut = 'en_cours'
+           ORDER BY m.date_sortie DESC"""
+    )
+
+
+def sortir_cheque_signature(cheque_id: int, porteur: str = "", notes: str = "") -> int:
+    """Enregistre la sortie physique d'un chèque pour signature / légalisation du certificat."""
+    chq = get_cheque(cheque_id)
+    if not chq:
+        raise ValueError("Chèque introuvable.")
+    active = get_sortie_signature_active(cheque_id)
+    if active:
+        raise ValueError(
+            f"Ce chèque est déjà sorti pour signature depuis le {str(active.get('date_sortie',''))[:10]} "
+            f"(porteur : {active.get('porteur') or '—'})."
+        )
+    dossier_id = int(chq["dossier_id"])
+    empl_depart = (chq.get("emplacement_physique") or "Bureau").strip()
+    if empl_depart == EMPL_SORTIE_SIGNATURE:
+        empl_depart = "Bureau"
+    agent = session.get_agent()
+    today_iso = date.today().isoformat()
+    now_iso = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+
+    with DB() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO emplacements (nom) VALUES (?)",
+            (EMPL_SORTIE_SIGNATURE,),
+        )
+        cur = conn.execute(
+            """INSERT INTO mouvements_cheques
+               (cheque_id, dossier_id, type_mouvement, emplacement_depart, emplacement_arrivee,
+                porteur, motif, agent_nom, date_sortie, statut, notes)
+               VALUES (?, ?, 'sortie_signature', ?, ?, ?, 'Signature certificat', ?, ?, 'en_cours', ?)""",
+            (
+                cheque_id, dossier_id, empl_depart, EMPL_SORTIE_SIGNATURE,
+                porteur.strip(), agent, now_iso, notes.strip(),
+            ),
+        )
+        mvt_id = cur.lastrowid or 0
+        conn.execute(
+            "UPDATE cheques SET emplacement_physique=?, date_emplacement=? WHERE id=?",
+            (EMPL_SORTIE_SIGNATURE, today_iso, cheque_id),
+        )
+        conn.execute(
+            """INSERT INTO actions (dossier_id, type_action, agent, resultat, montant, notes, date_action)
+               VALUES (?, 'Sortie signature certificat', ?, ?, 0, ?, ?)""",
+            (
+                dossier_id,
+                agent,
+                f"Porteur : {porteur.strip() or 'Non précisé'}",
+                f"Chèque N°{chq.get('numero_cheque','')} sorti de « {empl_depart} »"
+                + (f" — {notes.strip()}" if notes.strip() else ""),
+                now_iso,
+            ),
+        )
+    log_audit(
+        "SORTIE_SIGNATURE",
+        "cheque",
+        cheque_id,
+        f"Sortie signature certificat · Chèque N°{chq.get('numero_cheque','')} (dossier #{dossier_id}) · "
+        f"De {empl_depart} · Porteur : {porteur.strip() or '—'}",
+    )
+    return mvt_id
+
+
+def retourner_cheque_signature(
+    cheque_id: int,
+    emplacement_retour: str = "",
+    marquer_certificat: bool = False,
+    notes: str = "",
+) -> str:
+    """Enregistre le retour physique d'un chèque sorti pour signature de certificat."""
+    chq = get_cheque(cheque_id)
+    if not chq:
+        raise ValueError("Chèque introuvable.")
+    active = get_sortie_signature_active(cheque_id)
+    dest = (emplacement_retour or (active.get("emplacement_depart") if active else "") or "Bureau").strip()
+    agent = session.get_agent()
+    today_iso = date.today().isoformat()
+    now_iso = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    dossier_id = int(chq["dossier_id"])
+
+    with DB() as conn:
+        if active:
+            new_notes = active.get("notes") or ""
+            if notes.strip():
+                new_notes = f"{new_notes} · Retour: {notes.strip()}" if new_notes else f"Retour: {notes.strip()}"
+            conn.execute(
+                "UPDATE mouvements_cheques SET statut='retourne', date_retour=?, notes=? WHERE id=?",
+                (now_iso, new_notes, active["id"]),
+            )
+        if marquer_certificat:
+            conn.execute(
+                """UPDATE cheques
+                   SET emplacement_physique=?, date_emplacement=?,
+                       certificat_paiement=1,
+                       certificat_paiement_date=CASE WHEN COALESCE(certificat_paiement_date,'')='' THEN ? ELSE certificat_paiement_date END
+                   WHERE id=?""",
+                (dest, today_iso, today_iso, cheque_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE cheques SET emplacement_physique=?, date_emplacement=? WHERE id=?",
+                (dest, today_iso, cheque_id),
+            )
+        conn.execute(
+            """INSERT INTO actions (dossier_id, type_action, agent, resultat, montant, notes, date_action)
+               VALUES (?, 'Retour signature certificat', ?, ?, 0, ?, ?)""",
+            (
+                dossier_id,
+                agent,
+                f"Replacé à : {dest}" + (" · Certificat délivré" if marquer_certificat else ""),
+                f"Retour chèque N°{chq.get('numero_cheque','')}"
+                + (f" — {notes.strip()}" if notes.strip() else ""),
+                now_iso,
+            ),
+        )
+    log_audit(
+        "SORTIE_SIGNATURE",
+        "cheque",
+        cheque_id,
+        f"Retour signature certificat · Chèque N°{chq.get('numero_cheque','')} (dossier #{dossier_id}) · "
+        f"Replacé à {dest}" + (" · Certificat délivré" if marquer_certificat else ""),
+    )
+    return dest
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# MOTEUR DE WORKFLOW DE RECOUVREMENT GUIDÉ
+# ═════════════════════════════════════════════════════════════════════════════
+
+WORKFLOW_STEPS: list[tuple[str, str]] = [
+    ("impaye",       "Impayé"),
+    ("relance1",     "Relance"),
+    ("mdm",          "MDM"),
+    ("amiable_src",  "Amiable / SRC"),
+    ("judiciaire",   "Judiciaire"),
+    ("regle",        "Réglé"),
+]
+
+
+def _wf_stage_index(statut: str) -> int:
+    m = {
+        "impaye": 0,
+        "relance1": 1,
+        "mdm": 2,
+        "amiable": 3,
+        "recouvrement": 3,
+        "judiciaire": 4,
+        "regle": 5,
+        "irrecouvrables": 5,
+    }
+    return m.get(statut or "impaye", 0)
+
+
+def get_workflow_recommendation(dossier_id: int) -> dict:
+    """Calcule l'étape actuelle et la prochaine action recommandée selon les délais
+    configurés dans Paramètres (3/15/30/45/90 j), la nature des titres (Chèque CNP,
+    Papillon de rejet, Traite) et la Loi n° 2024-41.
+    """
+    dos = get_dossier(dossier_id)
+    if not dos:
+        raise ValueError("Dossier introuvable.")
+    statut = str(dos.get("statut") or "impaye")
+    stage_idx = _wf_stage_index(statut)
+    anc = int(dos.get("anciennete_jours") or 0)
+    rupture = bool(dos.get("rupture_accord"))
+
+    def _p_int(cle: str, default: int) -> int:
+        try:
+            return int(float(get_param(cle, default) or default))
+        except Exception:
+            return default
+
+    d_rel1 = _p_int("delai_relance1", 3)
+    d_mdm1 = _p_int("delai_mdm1", 15)
+    d_src  = _p_int("delai_src", 45)
+    d_jud  = _p_int("delai_judiciaire", 90)
+
+    if statut in ("regle", "irrecouvrables"):
+        return {
+            "statut": statut,
+            "stage_index": stage_idx,
+            "next_statut": "",
+            "title": "Dossier soldé" if statut == "regle" else "Dossier classé irrécouvrable",
+            "reason": "Aucune action de recouvrement requise.",
+            "action_code": "",
+            "action_type": "",
+            "button_label": "",
+            "next_days": 0,
+            "is_urgent": False,
+        }
+
+    unpaid = [
+        c for c in list_cheques(dossier_id)
+        if c.get("statut_cheque") not in ("regle", "irrecouvrables")
+    ]
+    has_papillon = any(
+        (c.get("type_effet") or "cheque").strip().lower() == "cheque"
+        and classify_motif_rejet(c.get("motif_refus"))["doc_type"] == "papillon"
+        for c in unpaid
+    )
+    has_traite = any((c.get("type_effet") or "cheque").strip().lower() == "traite" for c in unpaid)
+    has_penal = any(
+        (c.get("type_effet") or "cheque").strip().lower() == "cheque"
+        and float(c.get("montant") or 0) > 5000
+        for c in unpaid
+    )
+
+    # Priorité 1 : Préavis BCT 7 j ouvrables expiré sans CNP reçu
+    today = date.today()
+    for c in unpaid:
+        if (
+            (c.get("type_effet") or "cheque").strip().lower() == "cheque"
+            and not c.get("attestation")
+            and c.get("date_presentation")
+            and classify_motif_rejet(c.get("motif_refus"))["doc_type"] == "cnp"
+        ):
+            try:
+                dt_p = datetime.strptime(str(c["date_presentation"])[:10], "%Y-%m-%d").date()
+                if today >= add_business_days(dt_p, 7):
+                    return {
+                        "statut": statut,
+                        "stage_index": stage_idx,
+                        "next_statut": statut,
+                        "title": "Réclamer le CNP (ANR) à la banque",
+                        "reason": "Préavis BCT de 7 jours ouvrables expiré — certificat non encore marqué reçu.",
+                        "action_code": "banque_cnp",
+                        "action_type": "Demande CNP Banque",
+                        "button_label": "📄 Demander CNP",
+                        "next_days": 5,
+                        "is_urgent": True,
+                    }
+            except ValueError:
+                pass
+
+    # Priorité 2 : Chèque en Papillon de rejet (vice de forme) au stade initial
+    if has_papillon and statut in ("impaye", "relance1"):
+        return {
+            "statut": statut,
+            "stage_index": stage_idx,
+            "next_statut": "relance1",
+            "title": "Régularisation Papillon de rejet (vice de forme)",
+            "reason": "Envoyer l'avis de régularisation pour remplacement du chèque (art. 410 bis C.com).",
+            "action_code": "papillon",
+            "action_type": "Courrier RAR",
+            "button_label": "📎 Avis Papillon",
+            "next_days": 5,
+            "is_urgent": True,
+        }
+
+    # Priorité 3 : Rupture d'accord amiable
+    if statut == "amiable" and rupture:
+        return {
+            "statut": statut,
+            "stage_index": stage_idx,
+            "next_statut": "mdm",
+            "title": "Accord amiable rompu — Escalade MDM",
+            "reason": "Échéance dépassée non réglée : envoyer une mise en demeure formelle.",
+            "action_code": "mdm_traite" if has_traite else "mdm_cheque",
+            "action_type": "Mise en demeure (MDM)",
+            "button_label": "⚠️ Envoyer MDM",
+            "next_days": 8,
+            "is_urgent": True,
+        }
+
+    # Progression standard guidée par les délais Paramètres
+    if statut == "impaye":
+        if anc >= d_mdm1:
+            return {
+                "statut": statut,
+                "stage_index": stage_idx,
+                "next_statut": "mdm",
+                "title": "Passer en Mise en demeure (MDM)",
+                "reason": f"Ancienneté {anc} j ≥ délai MDM ({d_mdm1} j).",
+                "action_code": "mdm_traite" if has_traite else "mdm_cheque",
+                "action_type": "Mise en demeure (MDM)",
+                "button_label": "⚠️ Passer en MDM",
+                "next_days": max(7, d_src - d_mdm1),
+                "is_urgent": True,
+            }
+        return {
+            "statut": statut,
+            "stage_index": stage_idx,
+            "next_statut": "relance1",
+            "title": "Effectuer la 1ère relance amiable",
+            "reason": f"Délai 1ère relance : {d_rel1} j (ancienneté {anc} j).",
+            "action_code": "whatsapp",
+            "action_type": "Appel téléphonique",
+            "button_label": "📞 Lancer 1ère relance",
+            "next_days": max(3, d_mdm1 - d_rel1),
+            "is_urgent": anc >= d_rel1,
+        }
+
+    if statut == "relance1":
+        return {
+            "statut": statut,
+            "stage_index": stage_idx,
+            "next_statut": "mdm",
+            "title": "Envoyer la Mise en demeure (MDM)",
+            "reason": f"Étape suivante après 1ère relance (seuil MDM : {d_mdm1} j, ancienneté {anc} j).",
+            "action_code": "mdm_traite" if has_traite else "mdm_cheque",
+            "action_type": "Mise en demeure (MDM)",
+            "button_label": "⚠️ Passer en MDM",
+            "next_days": 8,
+            "is_urgent": anc >= d_mdm1,
+        }
+
+    if statut == "mdm":
+        if anc >= d_jud or has_traite:
+            return {
+                "statut": statut,
+                "stage_index": stage_idx,
+                "next_statut": "judiciaire",
+                "title": "Saisir l'Huissier / Passer en Judiciaire",
+                "reason": (
+                    "Traite impayée : protêt / injonction de payer."
+                    if has_traite
+                    else f"Ancienneté {anc} j ≥ seuil judiciaire ({d_jud} j) · "
+                         + ("Voie pénale/civile (> 5 000 DT)" if has_penal else "Voie civile (≤ 5 000 DT)")
+                ),
+                "action_code": "huissier",
+                "action_type": "Jugement / Injonction",
+                "button_label": "⚖️ Réquisition Huissier",
+                "next_days": 15,
+                "is_urgent": anc >= d_jud,
+            }
+        return {
+            "statut": statut,
+            "stage_index": stage_idx,
+            "next_statut": "amiable",
+            "title": "Conclure un accord amiable ou confier à une SRC",
+            "reason": f"Après MDM (seuil SRC : {d_src} j, ancienneté {anc} j).",
+            "action_code": "protocole",
+            "action_type": "Accord amiable",
+            "button_label": "🤝 Protocole amiable",
+            "next_days": 15,
+            "is_urgent": anc >= d_src,
+        }
+
+    if statut == "amiable":
+        return {
+            "statut": statut,
+            "stage_index": stage_idx,
+            "next_statut": "amiable",
+            "title": "Suivre l'échéancier amiable en cours",
+            "reason": "Accord actif sans rupture détectée.",
+            "action_code": "protocole",
+            "action_type": "Accord amiable",
+            "button_label": "🤝 Voir protocole",
+            "next_days": 15,
+            "is_urgent": False,
+        }
+
+    if statut == "recouvrement":
+        return {
+            "statut": statut,
+            "stage_index": stage_idx,
+            "next_statut": "judiciaire" if anc >= d_jud else "recouvrement",
+            "title": "Escalader au judiciaire (Avocat)" if anc >= d_jud else "Suivi portefeuille SRC",
+            "reason": f"Dossier en SRC (ancienneté {anc} j · seuil judiciaire {d_jud} j).",
+            "action_code": "avocat",
+            "action_type": "Jugement / Injonction",
+            "button_label": "👨‍⚖️ Transmission Avocat",
+            "next_days": 15,
+            "is_urgent": anc >= d_jud,
+        }
+
+    # judiciaire
+    return {
+        "statut": statut,
+        "stage_index": stage_idx,
+        "next_statut": "judiciaire",
+        "title": "Suivi contentieux (Avocat / Huissier)",
+        "reason": "Transmettre le décompte actualisé à votre conseil juridique.",
+        "action_code": "avocat",
+        "action_type": "Jugement / Injonction",
+        "button_label": "👨‍⚖️ Dossier Avocat",
+        "next_days": 30,
+        "is_urgent": False,
+    }
+
+
+def advance_workflow_step(
+    dossier_id: int,
+    next_statut: str,
+    action_type: str,
+    notes: str = "",
+    next_days: int = 7,
+) -> None:
+    """Fait avancer le dossier dans le workflow, journalise l'action et planifie la suite."""
+    from datetime import timedelta
+    agent = session.get_agent()
+    now_iso = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    next_dt = (date.today() + timedelta(days=max(1, next_days))).isoformat() if next_days > 0 else ""
+
+    with DB() as conn:
+        if next_statut:
+            conn.execute(
+                """UPDATE dossiers
+                   SET statut=?, next_action_date=?, next_action_type=?, updated_at=?
+                   WHERE id=?""",
+                (next_statut, next_dt, action_type, now_iso, dossier_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE dossiers SET next_action_date=?, next_action_type=?, updated_at=? WHERE id=?",
+                (next_dt, action_type, now_iso, dossier_id),
+            )
+        if action_type:
+            conn.execute(
+                """INSERT INTO actions (dossier_id, type_action, agent, resultat, montant, notes, date_action)
+                   VALUES (?, ?, ?, ?, 0, ?, ?)""",
+                (dossier_id, action_type, agent, f"Workflow → {next_statut or 'suivi'}", notes, now_iso),
+            )
+    log_audit(
+        "WORKFLOW_ETAPE",
+        "dossier",
+        dossier_id,
+        f"Workflow dossier #{dossier_id} → statut '{next_statut}' · Action : {action_type} · Prochaine échéance : {next_dt}",
+    )
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# INVENTAIRE PHYSIQUE DES CHÈQUES
+# ═════════════════════════════════════════════════════════════════════════════
+
+def list_inventaires(limit: int = 50) -> list[dict]:
+    return query(
+        "SELECT * FROM inventaires ORDER BY id DESC LIMIT ?",
+        (limit,),
+    )
+
+
+def get_inventaire(inventaire_id: int) -> dict | None:
+    r = query("SELECT * FROM inventaires WHERE id=?", (inventaire_id,))
+    return r[0] if r else None
+
+
+def create_inventaire(
+    scope_type: str,
+    scope_valeur: str = "",
+    nom: str = "",
+    notes: str = "",
+    inclure_regles: bool = False,
+) -> int:
+    """Crée une session d'inventaire physique et pré-charge les chèques attendus."""
+    agent = session.get_agent()
+    today_lbl = date.today().strftime("%d/%m/%Y")
+    if not nom.strip():
+        if scope_type == "boite":
+            nom = f"Inventaire Boîte {scope_valeur} — {today_lbl}"
+        elif scope_type == "emplacement":
+            nom = f"Inventaire {scope_valeur} — {today_lbl}"
+        else:
+            nom = f"Inventaire global — {today_lbl}"
+
+    where = ["COALESCE(c.type_effet,'cheque') = 'cheque'"]
+    params: list = []
+    if not inclure_regles:
+        where.append("c.statut_cheque NOT IN ('regle', 'irrecouvrables')")
+    if scope_type == "emplacement" and scope_valeur:
+        where.append("COALESCE(c.emplacement_physique, '') = ?")
+        params.append(scope_valeur)
+    elif scope_type == "boite" and scope_valeur:
+        where.append("ba.code = ?")
+        params.append(scope_valeur)
+
+    expected = query(
+        f"""SELECT c.id, c.numero_cheque, COALESCE(c.emplacement_physique, '') AS empl,
+                   COALESCE(ba.code, '') AS boite_code
+            FROM cheques c
+            JOIN dossiers d ON c.dossier_id = d.id
+            LEFT JOIN boites_archive ba ON d.boite_id = ba.id
+            WHERE {' AND '.join(where)}
+            ORDER BY c.numero_cheque ASC""",
+        tuple(params),
+    )
+
+    with DB() as conn:
+        cur = conn.execute(
+            """INSERT INTO inventaires (nom, scope_type, scope_valeur, statut, agent_nom, notes)
+               VALUES (?, ?, ?, 'en_cours', ?, ?)""",
+            (nom.strip(), scope_type, scope_valeur, agent, notes.strip()),
+        )
+        inv_id = cur.lastrowid or 0
+        if expected:
+            conn.executemany(
+                """INSERT INTO inventaire_lignes
+                   (inventaire_id, cheque_id, numero_scanne, statut_ligne, emplacement_attendu)
+                   VALUES (?, ?, ?, 'attendu', ?)""",
+                [
+                    (inv_id, r["id"], r["numero_cheque"] or "", r["empl"] or r["boite_code"])
+                    for r in expected
+                ],
+            )
+    log_audit(
+        "INVENTAIRE",
+        "inventaire",
+        inv_id,
+        f"Ouverture {nom} ({scope_type}={scope_valeur or 'tous'}) · {len(expected)} chèque(s) attendu(s)",
+    )
+    return inv_id
+
+
+def scan_inventaire_cheque(inventaire_id: int, raw_numero: str) -> dict:
+    """Pointe un numéro de chèque (clavier ou douchette) dans la session d'inventaire.
+    Retourne {'status': 'present'|'deja_present'|'mal_classe'|'inconnu', 'message': ..., 'ligne_id': ...}
+    """
+    inv = get_inventaire(inventaire_id)
+    if not inv:
+        raise ValueError("Inventaire introuvable.")
+    if inv.get("statut") == "cloture":
+        raise ValueError("Cet inventaire est déjà clôturé.")
+
+    num = normalize_numero_cheque(raw_numero, type_effet="cheque")
+    if not num:
+        raise ValueError("Veuillez saisir un numéro de chèque.")
+
+    now_iso = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    scope_val = inv.get("scope_valeur") or ""
+
+    # 1. Déjà présent dans la session ?
+    existing = query(
+        """SELECT il.*, c.banque, c.montant, d.numero_dossier, de.raison_sociale
+           FROM inventaire_lignes il
+           LEFT JOIN cheques c ON il.cheque_id = c.id
+           LEFT JOIN dossiers d ON c.dossier_id = d.id
+           LEFT JOIN debiteurs de ON d.debiteur_id = de.id
+           WHERE il.inventaire_id = ? AND il.numero_scanne = ?
+           ORDER BY CASE il.statut_ligne WHEN 'attendu' THEN 0 ELSE 1 END, il.id ASC""",
+        (inventaire_id, num),
+    )
+    if existing:
+        # Priorité à une ligne encore 'attendu'
+        att = next((x for x in existing if x["statut_ligne"] == "attendu"), None)
+        if att:
+            execute(
+                "UPDATE inventaire_lignes SET statut_ligne='present', emplacement_trouve=?, scanned_at=? WHERE id=?",
+                (scope_val, now_iso, att["id"]),
+            )
+            return {
+                "status": "present",
+                "ligne_id": att["id"],
+                "message": (
+                    f"✅ Chèque N° {num} pointé PRÉSENT — "
+                    f"{att.get('numero_dossier') or ''} ({att.get('raison_sociale') or ''})"
+                ),
+            }
+        first = existing[0]
+        return {
+            "status": "deja_present",
+            "ligne_id": first["id"],
+            "message": f"ℹ️ Chèque N° {num} déjà pointé ({first['statut_ligne']}).",
+        }
+
+    # 2. Absent des attendus : existe-t-il ailleurs dans la base ?
+    in_db = query(
+        """SELECT c.id, c.numero_cheque, c.banque, c.montant, c.statut_cheque,
+                  COALESCE(c.emplacement_physique, '') AS empl,
+                  d.numero_dossier, de.raison_sociale, COALESCE(ba.code, '') AS boite_code
+           FROM cheques c
+           JOIN dossiers d ON c.dossier_id = d.id
+           JOIN debiteurs de ON d.debiteur_id = de.id
+           LEFT JOIN boites_archive ba ON d.boite_id = ba.id
+           WHERE c.numero_cheque = ?
+           ORDER BY c.id DESC LIMIT 1""",
+        (num,),
+    )
+    if in_db:
+        c = in_db[0]
+        note = (
+            f"Enregistré en base : {c['numero_dossier']} ({c['raison_sociale']}) · "
+            f"Statut={c['statut_cheque']} · Empl={c['empl'] or '—'} · Boîte={c['boite_code'] or '—'}"
+        )
+        lid = execute(
+            """INSERT INTO inventaire_lignes
+               (inventaire_id, cheque_id, numero_scanne, statut_ligne, emplacement_attendu, emplacement_trouve, scanned_at, notes)
+               VALUES (?, ?, ?, 'mal_classe', ?, ?, ?, ?)""",
+            (inventaire_id, c["id"], num, c["empl"] or c["boite_code"], scope_val, now_iso, note),
+        )
+        return {
+            "status": "mal_classe",
+            "ligne_id": lid,
+            "message": f"🔀 Chèque N° {num} MAL CLASSÉ — {note}",
+        }
+
+    # 3. Totalement inconnu en base
+    lid = execute(
+        """INSERT INTO inventaire_lignes
+           (inventaire_id, cheque_id, numero_scanne, statut_ligne, emplacement_trouve, scanned_at, notes)
+           VALUES (?, NULL, ?, 'inconnu', ?, ?, 'Titre physique absent de la base de données')""",
+        (inventaire_id, num, scope_val, now_iso),
+    )
+    return {
+        "status": "inconnu",
+        "ligne_id": lid,
+        "message": f"🆕 Chèque N° {num} INCONNU en base de données.",
+    }
+
+
+def marquer_ligne_inventaire_present(ligne_id: int) -> None:
+    now_iso = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    execute(
+        "UPDATE inventaire_lignes SET statut_ligne='present', scanned_at=? WHERE id=? AND statut_ligne='attendu'",
+        (now_iso, ligne_id),
+    )
+
+
+def corriger_emplacement_inventaire(inventaire_id: int, ligne_id: int) -> str:
+    """Met à jour l'emplacement physique d'un chèque mal classé vers celui de l'inventaire."""
+    inv = get_inventaire(inventaire_id)
+    if not inv:
+        raise ValueError("Inventaire introuvable.")
+    if inv.get("scope_type") != "emplacement" or not inv.get("scope_valeur"):
+        raise ValueError("La correction automatique d'emplacement est disponible pour un inventaire par emplacement.")
+    r = query("SELECT * FROM inventaire_lignes WHERE id=? AND inventaire_id=?", (ligne_id, inventaire_id))
+    if not r or not r[0].get("cheque_id"):
+        raise ValueError("Ligne ou chèque introuvable.")
+    line = r[0]
+    new_empl = inv["scope_valeur"]
+    today_iso = date.today().isoformat()
+    with DB() as conn:
+        conn.execute(
+            "UPDATE cheques SET emplacement_physique=?, date_emplacement=? WHERE id=?",
+            (new_empl, today_iso, line["cheque_id"]),
+        )
+        conn.execute(
+            "UPDATE inventaire_lignes SET statut_ligne='present', emplacement_attendu=?, emplacement_trouve=?, notes=? WHERE id=?",
+            (new_empl, new_empl, f"Emplacement corrigé → {new_empl}", ligne_id),
+        )
+    log_audit(
+        "INVENTAIRE",
+        "cheque",
+        line["cheque_id"],
+        f"Inventaire #{inventaire_id} : emplacement titre N°{line['numero_scanne']} corrigé → {new_empl}",
+    )
+    return new_empl
+
+
+def list_inventaire_lignes(inventaire_id: int, filtre: str | None = None) -> list[dict]:
+    where = ["il.inventaire_id = ?"]
+    params: list = [inventaire_id]
+    if filtre and filtre != "tous":
+        where.append("il.statut_ligne = ?")
+        params.append(filtre)
+    return query(
+        f"""SELECT il.*,
+                   c.dossier_id, c.banque, c.montant, c.statut_cheque,
+                   COALESCE(c.emplacement_physique, '') AS empl_actuel,
+                   d.numero_dossier, de.raison_sociale, COALESCE(ba.code, '') AS boite_code
+            FROM inventaire_lignes il
+            LEFT JOIN cheques c ON il.cheque_id = c.id
+            LEFT JOIN dossiers d ON c.dossier_id = d.id
+            LEFT JOIN debiteurs de ON d.debiteur_id = de.id
+            LEFT JOIN boites_archive ba ON d.boite_id = ba.id
+            WHERE {' AND '.join(where)}
+            ORDER BY CASE il.statut_ligne
+                WHEN 'inconnu' THEN 0
+                WHEN 'mal_classe' THEN 1
+                WHEN 'attendu' THEN 2
+                ELSE 3
+            END, il.id DESC""",
+        tuple(params),
+    )
+
+
+def get_inventaire_stats(inventaire_id: int) -> dict:
+    rows = query(
+        """SELECT il.statut_ligne, COUNT(*) AS nb,
+                  ROUND(SUM(COALESCE(c.montant, 0)), 3) AS total
+           FROM inventaire_lignes il
+           LEFT JOIN cheques c ON il.cheque_id = c.id
+           WHERE il.inventaire_id = ?
+           GROUP BY il.statut_ligne""",
+        (inventaire_id,),
+    )
+    m = {r["statut_ligne"]: (int(r["nb"]), float(r["total"] or 0.0)) for r in rows}
+    present_nb, present_mt = m.get("present", (0, 0.0))
+    manquant_nb, manquant_mt = m.get("attendu", (0, 0.0))
+    mal_nb, mal_mt = m.get("mal_classe", (0, 0.0))
+    inc_nb, _ = m.get("inconnu", (0, 0.0))
+    attendus = present_nb + manquant_nb
+    taux = round((present_nb / attendus * 100.0), 1) if attendus > 0 else 100.0
+    return {
+        "attendus": attendus,
+        "present_nb": present_nb, "present_mt": round(present_mt, 3),
+        "manquant_nb": manquant_nb, "manquant_mt": round(manquant_mt, 3),
+        "mal_classe_nb": mal_nb, "mal_classe_mt": round(mal_mt, 3),
+        "inconnu_nb": inc_nb,
+        "taux_conformite": taux,
+    }
+
+
+def cloturer_inventaire(inventaire_id: int) -> None:
+    now_iso = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    execute(
+        "UPDATE inventaires SET statut='cloture', date_fin=? WHERE id=?",
+        (now_iso, inventaire_id),
+    )
+    st = get_inventaire_stats(inventaire_id)
+    log_audit(
+        "INVENTAIRE",
+        "inventaire",
+        inventaire_id,
+        f"Clôture inventaire #{inventaire_id} · Présents {st['present_nb']}/{st['attendus']} "
+        f"({st['taux_conformite']}%) · Manquants {st['manquant_nb']} · Mal classés {st['mal_classe_nb']} · Inconnus {st['inconnu_nb']}",
+    )
+
+
+def delete_inventaire(inventaire_id: int) -> None:
+    execute("DELETE FROM inventaires WHERE id=?", (inventaire_id,))
 
 
 # ═════════════════════════════════════════════════════════════════════════════

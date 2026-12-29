@@ -303,7 +303,7 @@ CREATE TABLE IF NOT EXISTS emplacements (
     actif       INTEGER DEFAULT 1,
     created_at  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%S','now'))
 );
-INSERT OR IGNORE INTO emplacements (nom) VALUES ('Bureau'), ('Magasin'), ('Chauffeur'), ('SRC'), ('Client');
+INSERT OR IGNORE INTO emplacements (nom) VALUES ('Bureau'), ('Magasin'), ('Chauffeur'), ('SRC'), ('Client'), ('Sortie — Signature certificat');
 
 -- ── Agents ────────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS agents (
@@ -327,6 +327,53 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_date ON audit_log(created_at);
 CREATE INDEX IF NOT EXISTS idx_audit_act  ON audit_log(action);
+
+-- ── Inventaire physique des chèques ───────────────────────────────────────
+CREATE TABLE IF NOT EXISTS inventaires (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    nom          TEXT NOT NULL,
+    scope_type   TEXT NOT NULL DEFAULT 'emplacement',  -- 'emplacement' | 'boite' | 'tous'
+    scope_valeur TEXT DEFAULT '',
+    statut       TEXT NOT NULL DEFAULT 'en_cours',     -- 'en_cours' | 'cloture'
+    agent_nom    TEXT DEFAULT '',
+    date_debut   TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%S','now')),
+    date_fin     TEXT DEFAULT '',
+    notes        TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS inventaire_lignes (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    inventaire_id       INTEGER NOT NULL REFERENCES inventaires(id) ON DELETE CASCADE,
+    cheque_id           INTEGER REFERENCES cheques(id) ON DELETE SET NULL,
+    numero_scanne       TEXT NOT NULL,
+    statut_ligne        TEXT NOT NULL DEFAULT 'attendu', -- 'attendu' | 'present' | 'mal_classe' | 'inconnu'
+    emplacement_attendu TEXT DEFAULT '',
+    emplacement_trouve  TEXT DEFAULT '',
+    scanned_at          TEXT DEFAULT '',
+    notes               TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_invl_inv ON inventaire_lignes(inventaire_id);
+CREATE INDEX IF NOT EXISTS idx_invl_chq ON inventaire_lignes(cheque_id);
+CREATE INDEX IF NOT EXISTS idx_invl_num ON inventaire_lignes(numero_scanne);
+
+-- ── Mouvements physiques des chèques (sorties signature certificat / prêts) ─
+CREATE TABLE IF NOT EXISTS mouvements_cheques (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    cheque_id           INTEGER NOT NULL REFERENCES cheques(id) ON DELETE CASCADE,
+    dossier_id          INTEGER NOT NULL REFERENCES dossiers(id) ON DELETE CASCADE,
+    type_mouvement      TEXT NOT NULL DEFAULT 'sortie_signature',
+    emplacement_depart  TEXT DEFAULT '',
+    emplacement_arrivee TEXT DEFAULT '',
+    porteur             TEXT DEFAULT '',
+    motif               TEXT DEFAULT '',
+    agent_nom           TEXT DEFAULT '',
+    date_sortie         TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%S','now')),
+    date_retour         TEXT DEFAULT '',
+    statut              TEXT NOT NULL DEFAULT 'en_cours', -- 'en_cours' | 'retourne'
+    notes               TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_mvt_chq ON mouvements_cheques(cheque_id);
+CREATE INDEX IF NOT EXISTS idx_mvt_st  ON mouvements_cheques(statut);
 INSERT OR IGNORE INTO agents (nom, role, password) VALUES ('Admin', 'admin', 'admin123');
 INSERT OR IGNORE INTO agents (nom, role) VALUES ('Agent Principal', 'agent');
 
@@ -458,7 +505,7 @@ SELECT
                 WHEN COALESCE(c.type_effet,'cheque')='traite' AND COALESCE(c.acceptee,1)=1 THEN 1095
                 WHEN COALESCE(c.type_effet,'cheque')='traite' THEN 365
                 WHEN (COALESCE(c.attestation,0)=1 OR COALESCE(c.date_presentation,'')!='')
-                     AND c.montant <= 5000 AND c.date_cheque >= '2025-02-02' THEN 5475
+                     AND c.montant <= 5000 THEN 5475
                 WHEN (COALESCE(c.attestation,0)=1 OR COALESCE(c.date_presentation,'')!='') THEN 1095
                 ELSE 180
             END)
@@ -601,7 +648,7 @@ SELECT
                 WHEN COALESCE(c.type_effet,'cheque')='traite' AND COALESCE(c.acceptee,1)=1 THEN 1095
                 WHEN COALESCE(c.type_effet,'cheque')='traite' THEN 365
                 WHEN (COALESCE(c.attestation,0)=1 OR COALESCE(c.date_presentation,'')!='')
-                     AND c.montant <= 5000 AND c.date_cheque >= '2025-02-02' THEN 5475
+                     AND c.montant <= 5000 THEN 5475
                 WHEN (COALESCE(c.attestation,0)=1 OR COALESCE(c.date_presentation,'')!='') THEN 1095
                 ELSE 180
             END)

@@ -478,8 +478,9 @@ class ChequeDialog(QDialog):
                 extra_bct = f"  ·  🏦 Préavis BCT (7 j ouvr.) expiré le {info['bct_preavis_fin']} : CNP à réclamer"
             else:
                 extra_bct = f"  ·  ⏱️ Préavis BCT (7 j ouvr.) jusqu'au {info['bct_preavis_fin']}"
+        loi_pfx = f"[{info['loi_badge']}]  ·  " if info.get("loi_badge") else ""
         self._lbl_legal.setText(
-            f"{icon} {info['regime_label']}  ·  Prescription : {info['prescription_restants']} j restants ({info['prescription_article']}){extra_bct}"
+            f"{icon} {loi_pfx}{info['regime_label']}  ·  Prescription : {info['prescription_restants']} j restants ({info['prescription_article']}){extra_bct}"
         )
         self._lbl_legal.setStyleSheet(
             f"background:{bg}; color:{fg}; font-size:8.5pt; padding:5px 8px; border-radius:5px;"
@@ -514,7 +515,10 @@ class ChequeDialog(QDialog):
             banque_val = resolve_combobox_text(self._banque)
             if num_norm:
                 dups = dao.find_duplicate_cheque(
-                    num_norm, banque_val, exclude_id=self._edit.get("id"), type_effet=t_eff
+                    num_norm, banque_val,
+                    exclude_id=self._edit.get("id"),
+                    type_effet=t_eff,
+                    dossier_id=self._dossier_id,
                 )
                 if dups:
                     lines = "\n".join(

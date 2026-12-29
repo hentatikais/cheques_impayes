@@ -470,7 +470,18 @@ class DossierDialog(QDialog):
                 and c.get("ncheque") == num_norm
                 and (c.get("banque") or "").strip().lower() == banque_val.strip().lower()
             ]
-            dups = dao.find_duplicate_cheque(num_norm, banque_val, type_effet=t_eff)
+            deb_id = self._cmb_deb.currentData()
+            deb_txt = self._cmb_deb.currentText().strip()
+            if deb_txt.startswith("—"):
+                deb_txt = ""
+            dups = (
+                dao.find_duplicate_cheque(
+                    num_norm, banque_val, type_effet=t_eff,
+                    debiteur_id=deb_id, raison_sociale=deb_txt,
+                )
+                if (deb_id is not None or deb_txt)
+                else []
+            )
             if same_local or dups:
                 parts = []
                 if same_local:

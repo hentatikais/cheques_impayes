@@ -300,7 +300,109 @@ class DashboardTab(QWidget):
             self._card_repartition.setMaximumHeight(230)
 
     def _on_alerts_click(self):
-        self.open_cheques_filter.emit(self._alerts_target_type, "impaye")
+        from PySide6.QtWidgets import QDialog, QMessageBox
+        from ui.widgets import StyledTable
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("🚨 Titres en alerte prioritaire")
+        dlg.setMinimumSize(940, 420)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        lbl = QLabel("Double-cliquez sur une ligne pour ouvrir la fiche du dossier concerné.")
+        lbl.setStyleSheet("color:#555; font-size:9pt;")
+        lay.addWidget(lbl)
+
+        tbl = StyledTable([
+            "Alerte", "Dossier", "Débiteur", "N° Titre", "Banque", "Montant", "Date réf.", "Détail"
+        ])
+        tbl.set_col_keys([
+            "alerte_label", "numero_dossier", "raison_sociale", "numero_cheque",
+            "banque", "montant_fmt", "date_fmt", "detail"
+        ])
+        lay.addWidget(tbl, 1)
+
+        def _reload():
+            items = dao.list_alert_cheques()
+            rows = []
+            for it in items:
+                rows.append({
+                    **it,
+                    "montant_fmt": fmt_money(it.get("montant") or 0),
+                    "date_fmt": fmt_dt(it.get("date_ref")),
+                })
+            tbl.load_rows(rows, [
+                "alerte_label", "numero_dossier", "raison_sociale", "numero_cheque",
+                "banque", "montant_fmt", "date_fmt", "detail"
+            ])
+            lbl.setText(
+                f"<b>{len(rows)} titre(s) en alerte prioritaire</b> — "
+                "double-cliquez sur une ligne pour ouvrir la fiche dossier."
+            )
+
+        def _open_selected():
+            row = tbl.selected_row_data()
+            if not isinstance(row, dict) or not row.get("dossier_id"):
+                return
+            from ui.dialogs.detail_dialog import DetailDialog
+            d = DetailDialog(int(row["dossier_id"]), dlg)
+            d.exec()
+            _reload()
+            self.refresh()
+
+        def _mark_cnp_received():
+            row = tbl.selected_row_data()
+            if not isinstance(row, dict) or not row.get("cheque_id"):
+                QMessageBox.information(dlg, "Sélection", "Sélectionnez un chèque dans la liste.")
+                return
+            if row.get("alerte_code") not in ("cnp_a_reclamer", "preavis_bct_en_cours"):
+                QMessageBox.information(dlg, "Alerte", "Cette action s'applique aux chèques en attente de CNP.")
+                return
+            rep = QMessageBox.question(
+                dlg, "Confirmer réception CNP",
+                f"Marquer le CNP (ANR) comme reçu pour le chèque N° {row.get('numero_cheque')} "
+                f"({row.get('raison_sociale')}) ?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if rep == QMessageBox.StandardButton.Yes:
+                dao.update_cheque(int(row["cheque_id"]), {"attestation": 1})
+                _reload()
+                self.refresh()
+
+        def _retour_sig_selected():
+            row = tbl.selected_row_data()
+            if not isinstance(row, dict) or not row.get("cheque_id"):
+                QMessageBox.information(dlg, "Sélection", "Sélectionnez un chèque dans la liste.")
+                return
+            if row.get("alerte_code") != "sortie_signature_retard":
+                QMessageBox.information(dlg, "Alerte", "Cette action s'applique aux chèques sortis pour signature.")
+                return
+            from ui.dialogs.detail_dialog import open_retour_signature_dialog
+            if open_retour_signature_dialog(dlg, int(row["cheque_id"])):
+                _reload()
+                self.refresh()
+
+        tbl.row_double_clicked.connect(lambda _r: _open_selected())
+
+        btns = QHBoxLayout()
+        btn_open = PrimaryButton("📂 Ouvrir le dossier")
+        btn_open.clicked.connect(_open_selected)
+        btn_cnp = SecondaryButton("✅ Marquer CNP reçu")
+        btn_cnp.clicked.connect(_mark_cnp_received)
+        btn_ret_sig = SecondaryButton("↩️ Enregistrer retour signature")
+        btn_ret_sig.clicked.connect(_retour_sig_selected)
+        btn_close = SecondaryButton("Fermer")
+        btn_close.clicked.connect(dlg.accept)
+        btns.addWidget(btn_open)
+        btns.addWidget(btn_cnp)
+        btns.addWidget(btn_ret_sig)
+        btns.addStretch()
+        btns.addWidget(btn_close)
+        lay.addLayout(btns)
+
+        _reload()
+        dlg.exec()
 
     def _open_remise_caisse(self):
         from ui.dialogs.remise_caisse_dialog import RemiseCaisseDialog
@@ -358,6 +460,9 @@ class DashboardTab(QWidget):
         n_arp = alerts.get("arp_non_regles", 0)
         n_cnp = alerts.get("cnp_a_reclamer", 0)
         n_prev = alerts.get("preavis_bct_en_cours", 0)
+        n_sig = alerts.get("sorties_signature_retard", 0)
+        if n_sig:
+            alert_parts.append(f"✍️ {n_sig} chèque(s) sorti(s) pour signature certificat depuis ≥ 3 j")
         if n_cnp:
             alert_parts.append(f"🏦 {n_cnp} chèque(s) : préavis BCT (7 j ouvrables) expiré — CNP à réclamer à la banque")
         if n_prev:

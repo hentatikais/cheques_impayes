@@ -97,6 +97,14 @@ class ChequesTab(QWidget):
         f_lay2.addWidget(QLabel("Rejet:"))
         f_lay2.addWidget(self._cmb_rejet)
 
+        self._cmb_loi = QComboBox()
+        self._cmb_loi.addItem("Tous régimes", None)
+        self._cmb_loi.addItem("📜 Avant 02/02/2025", "pre_loi")
+        self._cmb_loi.addItem("⚖️ Dès 02/02/2025 (Loi 2024-41)", "post_loi")
+        self._cmb_loi.currentIndexChanged.connect(self._on_filter_changed)
+        f_lay2.addWidget(QLabel("Régime:"))
+        f_lay2.addWidget(self._cmb_loi)
+
         btn_class_soc = SecondaryButton("📊 Classement par société")
         btn_class_soc.clicked.connect(self._open_classement_societes)
         f_lay2.addWidget(btn_class_soc)
@@ -187,6 +195,7 @@ class ChequesTab(QWidget):
         soc_id = self._cmb_soc.currentData()
         order  = self._cmb_order.currentData()
         rejet_type = self._cmb_rejet.currentData()
+        loi_regime = self._cmb_loi.currentData()
 
         # Construction de la clause WHERE
         where = "WHERE 1=1"
@@ -212,6 +221,14 @@ class ChequesTab(QWidget):
                 params.append(soc_id)
         if rejet_type:
             where += f" AND {dao.sql_rejet_type_clause('c.motif_refus', rejet_type)}"
+        if loi_regime in ("pre_loi", "post_loi"):
+            loi_dt = str(dao.get_param("date_entree_loi_2024", "2025-02-02") or "2025-02-02")[:10]
+            where += " AND COALESCE(c.type_effet,'cheque') = 'cheque'"
+            if loi_regime == "pre_loi":
+                where += " AND COALESCE(c.date_cheque, '') != '' AND c.date_cheque < ?"
+            else:
+                where += " AND c.date_cheque >= ?"
+            params.append(loi_dt)
 
         order_map = {
             "societe_asc": "CASE WHEN sc.nom IS NULL THEN 1 ELSE 0 END, sc.nom ASC, c.date_cheque DESC",
@@ -300,6 +317,11 @@ class ChequesTab(QWidget):
         act_att.triggered.connect(lambda: self._open_attestation(c_id))
         act_cert = menu.addAction("✅ Certificat de paiement (délivré / non)")
         act_cert.triggered.connect(lambda: self._toggle_certificat(c_id))
+        if chq_obj and (chq_obj.get("type_effet") or "cheque") == "cheque":
+            if dao.get_sortie_signature_active(int(c_id)) or chq_obj.get("emplacement_physique") == dao.EMPL_SORTIE_SIGNATURE:
+                menu.addAction("↩️ Enregistrer retour (signature certificat)…", lambda: self._retour_sig(int(c_id)))
+            else:
+                menu.addAction("✍️ Sortir pour signature certificat…", lambda: self._sortir_sig(int(c_id)))
         soc_menu = menu.addMenu("🏢 Société du certificat")
         act_soc_none = soc_menu.addAction("— Non précisée —")
         act_soc_none.triggered.connect(lambda checked=False: self._set_societe(c_id, None))
@@ -344,6 +366,16 @@ class ChequesTab(QWidget):
             return
         dlg = ChequeDialog(int(dossier_id), chq, self)
         if dlg.exec():
+            self.refresh()
+
+    def _sortir_sig(self, cheque_id: int):
+        from ui.dialogs.detail_dialog import open_sortie_signature_dialog
+        if open_sortie_signature_dialog(self, cheque_id):
+            self.refresh()
+
+    def _retour_sig(self, cheque_id: int):
+        from ui.dialogs.detail_dialog import open_retour_signature_dialog
+        if open_retour_signature_dialog(self, cheque_id):
             self.refresh()
 
     def _toggle_certificat(self, cheque_id: int):

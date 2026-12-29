@@ -547,6 +547,11 @@ class DossiersTab(QWidget):
 
         act_cert = menu.addAction("✅  Certificat de paiement (délivré / non)")
         act_cert.triggered.connect(lambda: self._toggle_cheque_certificat(cheque_id))
+        if chq_obj and (chq_obj.get("type_effet") or "cheque") == "cheque":
+            if dao.get_sortie_signature_active(cheque_id) or chq_obj.get("emplacement_physique") == dao.EMPL_SORTIE_SIGNATURE:
+                menu.addAction("↩️  Enregistrer retour (signature certificat)…", lambda: self._retour_sig_chq(cheque_id))
+            else:
+                menu.addAction("✍️  Sortir pour signature certificat…", lambda: self._sortir_sig_chq(cheque_id))
 
         soc_menu = menu.addMenu("🏢  Société du certificat")
         act_soc_none = soc_menu.addAction("— Non précisée —")
@@ -580,6 +585,22 @@ class DossiersTab(QWidget):
         dlg = ChequeDialog(did, rows[0], self)
         if dlg.exec():
             self._load_cheques(did)
+            self._load_data()
+
+    def _sortir_sig_chq(self, cheque_id: int):
+        from ui.dialogs.detail_dialog import open_sortie_signature_dialog
+        if open_sortie_signature_dialog(self, cheque_id):
+            did = getattr(self, "_current_dossier_id", None)
+            if did is not None:
+                self._load_cheques(did)
+            self._load_data()
+
+    def _retour_sig_chq(self, cheque_id: int):
+        from ui.dialogs.detail_dialog import open_retour_signature_dialog
+        if open_retour_signature_dialog(self, cheque_id):
+            did = getattr(self, "_current_dossier_id", None)
+            if did is not None:
+                self._load_cheques(did)
             self._load_data()
 
     def _toggle_cheque_certificat(self, cheque_id: int):

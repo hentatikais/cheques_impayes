@@ -1683,6 +1683,121 @@ def quittance_paiement(paiement_id: int, output_path: str):
     doc.build(story)
 
 
+def build_courrier_papillon_html(dossier_id: int) -> str:
+    """Construit le HTML A4 de l'avis de régularisation pour chèque(s) rejeté(s)
+    par Papillon de rejet (vice de forme — art. 410 bis C.com) pour aperçu / impression.
+    """
+    from html import escape
+    dos = dao.get_dossier(dossier_id)
+    if not dos:
+        raise ValueError("Dossier introuvable.")
+    all_chqs = dao.list_cheques(dossier_id)
+    pap_chqs = [
+        c for c in all_chqs
+        if c.get("statut_cheque") not in ("regle", "irrecouvrables")
+        and (c.get("type_effet") or "cheque").strip().lower() == "cheque"
+        and dao.classify_motif_rejet(c.get("motif_refus"))["doc_type"] == "papillon"
+    ]
+    if not pap_chqs:
+        raise ValueError("Aucun chèque impayé avec motif « Papillon de rejet » (vice de forme) dans ce dossier.")
+
+    soc = escape(str(dao.get_param("raison_sociale_societe", "Société") or "Société"))
+    mf = escape(str(dao.get_param("matricule_fiscal", "") or ""))
+    mf_line = f"<div style='font-size:9pt;color:#555;'>MF : {mf}</div>" if mf else ""
+
+    rows_html = []
+    total = 0.0
+    for c in pap_chqs:
+        mt = float(c.get("montant") or 0)
+        total += mt
+        rows_html.append(
+            "<tr>"
+            f"<td style='padding:6px 8px;border:1px solid #DDD;'>{escape(str(c.get('numero_cheque') or ''))}</td>"
+            f"<td style='padding:6px 8px;border:1px solid #DDD;'>{escape(str(c.get('banque') or ''))}</td>"
+            f"<td style='padding:6px 8px;border:1px solid #DDD;'>{escape(fmt_dt(c.get('date_cheque')))}</td>"
+            f"<td style='padding:6px 8px;border:1px solid #DDD;text-align:right;font-weight:600;'>{escape(fmt_money(mt))}</td>"
+            f"<td style='padding:6px 8px;border:1px solid #DDD;'>{escape(str(c.get('motif_refus') or 'Vice de forme'))}</td>"
+            "</tr>"
+        )
+    rows_html.append(
+        "<tr style='background:#F5F4FE;font-weight:700;'>"
+        "<td colspan='3' style='padding:7px 8px;border:1px solid #DDD;'>TOTAL</td>"
+        f"<td style='padding:7px 8px;border:1px solid #DDD;text-align:right;color:#534AB7;'>{escape(fmt_money(total))}</td>"
+        "<td style='padding:7px 8px;border:1px solid #DDD;'></td>"
+        "</tr>"
+    )
+
+    dest = [
+        f"<b>À l'attention de :</b> {escape(str(dos.get('raison_sociale') or ''))}",
+        f"<b>Dossier N° :</b> {escape(str(dos.get('numero_dossier') or ''))}",
+    ]
+    if dos.get("adresse"):
+        dest.append(f"<b>Adresse :</b> {escape(str(dos['adresse']))}")
+    if dos.get("telephone"):
+        dest.append(f"<b>Téléphone :</b> {escape(str(dos['telephone']))}")
+
+    return f"""<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8"></head>
+<body style="font-family:'Segoe UI',Arial,sans-serif;font-size:10.5pt;color:#1A1A2E;line-height:1.55;">
+  <table width="100%" cellspacing="0" cellpadding="0" style="border-bottom:2px solid #0F6E56;padding-bottom:8px;margin-bottom:14px;">
+    <tr>
+      <td><div style="font-size:13pt;font-weight:700;color:#0F6E56;">{soc}</div>{mf_line}</td>
+      <td align="right" style="font-size:9.5pt;color:#555;">Tunis, le {date.today().strftime('%d/%m/%Y')}</td>
+    </tr>
+  </table>
+
+  <h2 style="text-align:center;color:#534AB7;font-size:13pt;margin:12px 0 16px 0;">
+    AVIS DE RÉGULARISATION — PAPILLON DE REJET (VICE DE FORME)
+  </h2>
+
+  <div style="background:#F8F9FA;border:1px solid #E5E7EB;border-radius:6px;padding:10px 14px;margin-bottom:16px;">
+    {'<br>'.join(dest)}
+  </div>
+
+  <p>Madame, Monsieur,</p>
+  <p>
+    Nous vous informons que le(s) chèque(s) ci-dessous, émis à notre ordre, nous a/ont été retourné(s)
+    par la banque accompagné(s) d'un <b>papillon de rejet pour vice de forme / irrégularité matérielle</b>
+    (art. 410 bis du Code de commerce tunisien) :
+  </p>
+
+  <table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;margin:14px 0 16px 0;font-size:9.5pt;">
+    <thead>
+      <tr style="background:#534AB7;color:white;">
+        <th align="left" style="padding:7px 8px;border:1px solid #534AB7;">N° Chèque</th>
+        <th align="left" style="padding:7px 8px;border:1px solid #534AB7;">Banque</th>
+        <th align="left" style="padding:7px 8px;border:1px solid #534AB7;">Date</th>
+        <th align="right" style="padding:7px 8px;border:1px solid #534AB7;">Montant</th>
+        <th align="left" style="padding:7px 8px;border:1px solid #534AB7;">Motif du papillon</th>
+      </tr>
+    </thead>
+    <tbody>
+      {''.join(rows_html)}
+    </tbody>
+  </table>
+
+  <p>
+    Conformément aux usages bancaires et à l'article 410 bis du Code de commerce, lorsque la provision
+    est disponible, la banque réserve le montant correspondant jusqu'à régularisation.
+  </p>
+  <p>
+    Nous vous prions de bien vouloir vous présenter auprès de nos services dans un délai de
+    <b>cinq (5) jours ouvrables</b> afin de <b>régulariser la forme du/des titre(s) ou procéder à son/leur remplacement</b>
+    (par un nouveau chèque régulier, virement bancaire ou règlement en espèces contre restitution du titre initial).
+  </p>
+  <p>
+    À défaut de régularisation dans ce délai, nous nous verrons contraints d'engager les démarches de recouvrement appropriées.
+  </p>
+
+  <div style="text-align:right;margin-top:34px;font-weight:700;">Direction Recouvrement — {soc}</div>
+
+  <hr style="border:none;border-top:1px solid #DDD;margin-top:40px;">
+  <div style="font-size:8pt;color:#777;text-align:center;">
+    Document généré automatiquement — Avis de régularisation pour vice de forme (Papillon de rejet).
+  </div>
+</body></html>"""
+
+
 def courrier_regularisation_papillon(dossier_id: int, output_path: str):
     """Courrier de demande de régularisation / remplacement pour chèque(s) rejeté(s)
     par Papillon de rejet (vice de forme / irrégularité matérielle — art. 410 bis C.com).
@@ -1694,12 +1809,11 @@ def courrier_regularisation_papillon(dossier_id: int, output_path: str):
     pap_chqs = [
         c for c in all_chqs
         if c.get("statut_cheque") not in ("regle", "irrecouvrables")
+        and (c.get("type_effet") or "cheque").strip().lower() == "cheque"
         and dao.classify_motif_rejet(c.get("motif_refus"))["doc_type"] == "papillon"
     ]
     if not pap_chqs:
-        pap_chqs = [c for c in all_chqs if c.get("statut_cheque") not in ("regle", "irrecouvrables")]
-    if not pap_chqs:
-        raise ValueError("Aucun chèque impayé à régulariser dans ce dossier.")
+        raise ValueError("Aucun chèque impayé avec motif « Papillon de rejet » (vice de forme) dans ce dossier.")
 
     soc = dao.get_param("raison_sociale_societe", "Société") or "Société"
     mf = dao.get_param("matricule_fiscal", "") or ""
@@ -1837,6 +1951,112 @@ def bordereau_remise_caisse(remise_id: int, output_path: str):
     sig.setStyle(TableStyle([("ALIGN", (0, 0), (-1, -1), "CENTER")]))
     story.append(sig)
     doc.build(story)
+
+
+def build_pv_inventaire_html(inventaire_id: int) -> str:
+    """Construit le PV d'inventaire physique A4 en HTML (pour aperçu / impression)."""
+    from html import escape
+    inv = dao.get_inventaire(inventaire_id)
+    if not inv:
+        raise ValueError(f"Inventaire #{inventaire_id} introuvable.")
+    st = dao.get_inventaire_stats(inventaire_id)
+    lignes = dao.list_inventaire_lignes(inventaire_id)
+    manquants = [l for l in lignes if l["statut_ligne"] == "attendu"]
+    mal_classes = [l for l in lignes if l["statut_ligne"] == "mal_classe"]
+    inconnus = [l for l in lignes if l["statut_ligne"] == "inconnu"]
+
+    soc = escape(str(dao.get_param("raison_sociale_societe", "Société") or "Société"))
+    mf = escape(str(dao.get_param("matricule_fiscal", "") or ""))
+    mf_line = f"<div style='font-size:9pt;color:#555;'>MF : {mf}</div>" if mf else ""
+
+    def _rows_table(title: str, color: str, items: list[dict], show_notes: bool = False) -> str:
+        if not items:
+            return ""
+        trs = []
+        for it in items:
+            extra = escape(str(it.get("notes") or "")) if show_notes else escape(str(it.get("emplacement_attendu") or "—"))
+            trs.append(
+                "<tr>"
+                f"<td style='padding:5px 7px;border:1px solid #DDD;'>{escape(str(it.get('numero_scanne') or ''))}</td>"
+                f"<td style='padding:5px 7px;border:1px solid #DDD;'>{escape(str(it.get('numero_dossier') or '—'))}</td>"
+                f"<td style='padding:5px 7px;border:1px solid #DDD;'>{escape(str(it.get('raison_sociale') or '—'))}</td>"
+                f"<td style='padding:5px 7px;border:1px solid #DDD;'>{escape(str(it.get('banque') or '—'))}</td>"
+                f"<td style='padding:5px 7px;border:1px solid #DDD;text-align:right;'>{escape(fmt_money(it.get('montant') or 0)) if it.get('montant') else '—'}</td>"
+                f"<td style='padding:5px 7px;border:1px solid #DDD;'>{extra}</td>"
+                "</tr>"
+            )
+        col_last = "Observation" if show_notes else "Empl. attendu"
+        return (
+            f"<h3 style='color:{color};font-size:11pt;margin:14px 0 6px 0;'>{title} ({len(items)})</h3>"
+            "<table width='100%' cellspacing='0' cellpadding='0' style='border-collapse:collapse;font-size:8.8pt;'>"
+            f"<thead><tr style='background:{color};color:white;'>"
+            "<th align='left' style='padding:6px 7px;'>N° Chèque</th>"
+            "<th align='left' style='padding:6px 7px;'>Dossier</th>"
+            "<th align='left' style='padding:6px 7px;'>Débiteur</th>"
+            "<th align='left' style='padding:6px 7px;'>Banque</th>"
+            "<th align='right' style='padding:6px 7px;'>Montant</th>"
+            f"<th align='left' style='padding:6px 7px;'>{col_last}</th>"
+            "</tr></thead><tbody>" + "".join(trs) + "</tbody></table>"
+        )
+
+    ecarts_html = (
+        _rows_table("❌ Chèques manquants (non pointés)", "#A32D2D", manquants)
+        + _rows_table("🔀 Chèques mal classés / déplacés", "#854F0B", mal_classes, show_notes=True)
+        + _rows_table("🆕 Chèques physiques inconnus en base", "#534AB7", inconnus, show_notes=True)
+    )
+    if not ecarts_html:
+        ecarts_html = (
+            "<div style='background:#E1F5EE;border:1px solid #0F6E56;border-radius:6px;"
+            "padding:10px 14px;color:#0F6E56;font-weight:600;margin-top:12px;'>"
+            "✅ Aucun écart constaté : 100 % des chèques attendus ont été pointés physiquement."
+            "</div>"
+        )
+
+    return f"""<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8"></head>
+<body style="font-family:'Segoe UI',Arial,sans-serif;font-size:10pt;color:#1A1A2E;line-height:1.45;">
+  <table width="100%" cellspacing="0" cellpadding="0" style="border-bottom:2px solid #0F6E56;padding-bottom:8px;margin-bottom:12px;">
+    <tr>
+      <td><div style="font-size:13pt;font-weight:700;color:#0F6E56;">{soc}</div>{mf_line}</td>
+      <td align="right" style="font-size:9pt;color:#555;">Édité le {date.today().strftime('%d/%m/%Y')}</td>
+    </tr>
+  </table>
+
+  <h2 style="text-align:center;color:#1A1A2E;font-size:13pt;margin:10px 0 12px 0;">
+    PROCÈS-VERBAL D'INVENTAIRE PHYSIQUE DES CHÈQUES N° INV-{inv['id']:04d}
+  </h2>
+
+  <table width="100%" cellspacing="0" cellpadding="6" style="background:#F8F9FA;border:1px solid #DDD;border-radius:6px;font-size:9.5pt;margin-bottom:12px;">
+    <tr>
+      <td><b>Session :</b> {escape(str(inv.get('nom') or ''))}</td>
+      <td><b>Périmètre :</b> {escape(str(inv.get('scope_type') or ''))} ({escape(str(inv.get('scope_valeur') or 'Tous'))})</td>
+      <td><b>Statut :</b> {escape(str(inv.get('statut') or ''))}</td>
+    </tr>
+    <tr>
+      <td><b>Agent :</b> {escape(str(inv.get('agent_nom') or '—'))}</td>
+      <td><b>Début :</b> {escape(fmt_dt(inv.get('date_debut')))}</td>
+      <td><b>Clôture :</b> {escape(fmt_dt(inv.get('date_fin')) if inv.get('date_fin') else 'En cours')}</td>
+    </tr>
+  </table>
+
+  <table width="100%" cellspacing="0" cellpadding="8" style="border-collapse:collapse;text-align:center;font-size:9.5pt;margin-bottom:12px;">
+    <tr>
+      <td style="border:1px solid #DDD;background:#E1F5EE;color:#0F6E56;"><b>Présents</b><br>{st['present_nb']} / {st['attendus']} ({st['taux_conformite']:.1f} %)<br><span style="font-size:8.5pt;">{escape(fmt_money(st['present_mt']))}</span></td>
+      <td style="border:1px solid #DDD;background:#FCEBEB;color:#A32D2D;"><b>Manquants</b><br>{st['manquant_nb']}<br><span style="font-size:8.5pt;">{escape(fmt_money(st['manquant_mt']))}</span></td>
+      <td style="border:1px solid #DDD;background:#FAEEDA;color:#854F0B;"><b>Mal classés</b><br>{st['mal_classe_nb']}<br><span style="font-size:8.5pt;">{escape(fmt_money(st['mal_classe_mt']))}</span></td>
+      <td style="border:1px solid #DDD;background:#EEEDFE;color:#534AB7;"><b>Inconnus</b><br>{st['inconnu_nb']}</td>
+    </tr>
+  </table>
+
+  {ecarts_html}
+
+  <table width="100%" cellspacing="0" cellpadding="0" style="margin-top:38px;">
+    <tr>
+      <td align="center" width="50%"><b>Signature de l'Agent inventaire</b><br><br><br>__________________________</td>
+      <td align="center" width="50%"><b>Visa Direction / Contrôle</b><br><br><br>__________________________</td>
+    </tr>
+  </table>
+</body></html>"""
 
 
 

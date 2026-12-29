@@ -21,6 +21,7 @@ from ui.tabs.echeances_tab   import EcheancesTab
 from ui.tabs.parametres_tab  import ParametresTab
 from ui.tabs.src_tab         import SrcTab
 from ui.tabs.cheques_tab     import ChequesTab
+from ui.tabs.inventaire_tab  import InventaireTab
 
 
 NAV_ITEMS = [
@@ -29,6 +30,7 @@ NAV_ITEMS = [
     ("appels",      "📞",  "Appels prioritaires"),
     ("echeances",   "📅",  "Échéanciers"),
     ("archive",     "🗄️",  "Boîtes d'archive"),
+    ("inventaire",  "📦",  "Inventaire"),
     ("src",         "💼",  "Portefeuille SRC"),
     ("cheques",     "🎫",  "Liste Chèques"),
     ("debiteurs",   "👤",  "Débiteurs"),
@@ -169,6 +171,7 @@ class MainWindow(QMainWindow):
             "appels":     AppelsTab,
             "echeances":  EcheancesTab,
             "archive":    ArchiveTab,
+            "inventaire": InventaireTab,
             "src":        SrcTab,
             "cheques":    ChequesTab,
             "debiteurs":  DebiteursTab,
